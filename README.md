@@ -62,8 +62,9 @@ agyfold/
 | `hardThreshold` | `220000` | 硬阈值（Tokens） |
 | `backoffRatio` | `1.15` | 熔断上浮倍率 |
 | `cacheTtlSec` | `300` | Prompt Cache 滑动有效期（秒） |
-| `cacheWarnAheadSec` | `60` | 过期前提前预警秒数 |
+| `cacheWarnAheadSec` | `60` | 过期前触发提醒/自动压缩的剩余秒数 |
 | `minCachedTokens` | `50000` | 最小缓存预警体量 |
+| `cacheExpireAction` | `notify` | `notify`（仅通知）或 `compact`（自动压缩） |
 | `compactingTimeoutSec` | `90` | `COMPACTING` 最大锁定兜底时间（秒） |
 | `hookWaitTimeoutMs` | `20000` | `PreInvocation` 阻塞等待上限（严格低于 `hooks.json` 的 `25s`） |
 | `injectMode` | `userMessage` | `userMessage`（自动注入）或 `notify`（仅提醒） |

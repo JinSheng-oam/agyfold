@@ -240,3 +240,69 @@ test('detected manual CHECKPOINT records before/after tokens in audit history', 
   assert.equal(history[0].savedRatio, 75);
   assert.equal(manager.getSnapshot().sessions[0].compacted, false);
 });
+
+test('cacheExpireAction=compact auto-enqueues once in warn window and ignores already expired cache', () => {
+  const m = makeManager({ cacheTtlSec: 300, cacheWarnAheadSec: 45, cacheExpireAction: 'compact' });
+  m.manager.ingestTranscriptUpdate('c-auto', {
+    usage: {
+      totalInputTokens: 110000,
+      uncachedInputTokens: 5000,
+      cachedTokens: 105000,
+      timestampMs: m.now(),
+      stepIndex: 1,
+    },
+  });
+
+  // Still 240s elapsed (60s left > 45s) -> nothing yet
+  m.advance(240_000);
+  m.manager.tick();
+  assert.equal(m.manager.getSnapshot().sessions[0].queue.length, 0);
+
+  // Enter warn window (260s elapsed, 40s left <= 45s) -> auto-enqueues once with source='cache'
+  m.advance(20_000);
+  m.manager.tick();
+  let s = m.manager.getSnapshot().sessions[0];
+  assert.equal(s.queue.length, 1);
+  assert.equal(s.queue[0].source, 'cache');
+  assert.equal(m.alerts.filter((a) => a.type === 'cache-warn' && a.autoQueued).length, 1);
+
+  // User cancels -> must NOT re-enqueue on subsequent ticks in the same idle cycle
+  m.manager.cancelTask('c-auto', s.queue[0].id);
+  m.advance(5_000);
+  m.manager.tick();
+  assert.equal(m.manager.getSnapshot().sessions[0].queue.length, 0);
+
+  // Expired cache session must never auto-enqueue
+  const mExp = makeManager({ cacheTtlSec: 300, cacheWarnAheadSec: 45, cacheExpireAction: 'compact' });
+  mExp.manager.ingestTranscriptUpdate('c-exp', {
+    usage: {
+      totalInputTokens: 110000,
+      uncachedInputTokens: 5000,
+      cachedTokens: 105000,
+      timestampMs: mExp.now(),
+      stepIndex: 1,
+    },
+  });
+  mExp.advance(310_000);
+  mExp.manager.tick();
+  assert.equal(mExp.manager.getSnapshot().sessions[0].queue.length, 0);
+
+  // Switching live from notify -> compact inside warn window triggers auto-enqueue immediately
+  const mSwitch = makeManager({ cacheTtlSec: 300, cacheWarnAheadSec: 60, cacheExpireAction: 'notify' });
+  mSwitch.manager.ingestTranscriptUpdate('c-switch', {
+    usage: {
+      totalInputTokens: 100000,
+      uncachedInputTokens: 5000,
+      cachedTokens: 95000,
+      timestampMs: mSwitch.now(),
+      stepIndex: 1,
+    },
+  });
+  mSwitch.advance(255_000);
+  mSwitch.manager.tick();
+  assert.equal(mSwitch.manager.getSnapshot().sessions[0].queue.length, 0);
+  mSwitch.manager.updateConfig({ cacheExpireAction: 'compact' });
+  s = mSwitch.manager.getSnapshot().sessions[0];
+  assert.equal(s.queue.length, 1);
+  assert.equal(s.queue[0].source, 'cache');
+});

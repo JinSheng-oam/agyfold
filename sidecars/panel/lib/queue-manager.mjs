@@ -56,7 +56,12 @@ export class SessionQueueManager extends EventEmitter {
   }
 
   updateConfig(partial) {
+    const prevCacheAction = this.config.cacheExpireAction;
+    const prevWarnAhead = this.config.cacheWarnAheadSec;
     this.config = normalizeConfig(partial, this.config);
+    const cacheRuleChanged =
+      prevCacheAction !== this.config.cacheExpireAction ||
+      prevWarnAhead !== this.config.cacheWarnAheadSec;
     for (const session of this.sessions.values()) {
       if (session.backoffLevel === 0) {
         session.effectiveHardThreshold = this.config.hardThreshold;
@@ -64,6 +69,15 @@ export class SessionQueueManager extends EventEmitter {
         session.effectiveHardThreshold = Math.round(
           this.config.hardThreshold * Math.pow(this.config.backoffRatio, session.backoffLevel)
         );
+      }
+      if (
+        cacheRuleChanged &&
+        session.cacheWarned &&
+        !session.compacted &&
+        session.queue.length === 0 &&
+        (this.config.cacheExpireAction === 'compact' || prevWarnAhead !== this.config.cacheWarnAheadSec)
+      ) {
+        session.cacheWarned = false;
       }
       this._evaluateThresholds(session);
       this._evaluateCacheWarning(session);
@@ -320,6 +334,27 @@ export class SessionQueueManager extends EventEmitter {
     session.cacheAlertActive = cache.inWarnWindow;
     if (cache.inWarnWindow && !session.cacheWarned) {
       session.cacheWarned = true;
+      const shouldAutoCompact =
+        this.config.cacheExpireAction === 'compact' &&
+        !session.compacted &&
+        session.state === SessionState.IDLE &&
+        !session.queue.some((item) => item.source === 'cache' || item.source === 'auto');
+
+      if (shouldAutoCompact) {
+        this.enqueue(session.conversationId, {
+          source: 'cache',
+          focus: '',
+          silent: true,
+        });
+        this._pushAlert(
+          session,
+          'cache-warn',
+          `缓存 ${Math.round(session.cachedTokens / 1000)}K 将在 ${cache.remainingSec}s 后过期，已自动排队压缩`,
+          { remainingSec: cache.remainingSec, cachedTokens: session.cachedTokens, autoQueued: true }
+        );
+        return true;
+      }
+
       this._pushAlert(
         session,
         'cache-warn',

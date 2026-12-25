@@ -20,6 +20,7 @@ test('normalizeConfig clamps out-of-range values and enforces hard >= soft', () 
     backoffRatio: 9.9,
     cacheTtlSec: 100,
     cacheWarnAheadSec: 500,
+    cacheExpireAction: 'invalid',
     hookWaitTimeoutMs: 99999,
     injectMode: 'invalid',
   });
@@ -29,6 +30,7 @@ test('normalizeConfig clamps out-of-range values and enforces hard >= soft', () 
   assert.equal(cfg.backoffRatio, 2.5);
   assert.equal(cfg.cacheTtlSec, 100);
   assert.equal(cfg.cacheWarnAheadSec, 99);
+  assert.equal(cfg.cacheExpireAction, 'notify');
   assert.equal(cfg.hookWaitTimeoutMs, 23000);
   assert.equal(cfg.injectMode, 'userMessage');
 });
@@ -38,11 +40,16 @@ test('saveConfig and loadConfig persist atomically and merge defaults', () => {
   try {
     const cfgPath = join(dir, 'config.json');
     assert.deepEqual(loadConfig(cfgPath), DEFAULT_CONFIG);
-    saveConfig({ softThreshold: 150000, hardThreshold: 200000, injectMode: 'notify' }, DEFAULT_CONFIG, cfgPath);
+    saveConfig(
+      { softThreshold: 150000, hardThreshold: 200000, injectMode: 'notify', cacheExpireAction: 'compact' },
+      DEFAULT_CONFIG,
+      cfgPath
+    );
     const loaded = loadConfig(cfgPath);
     assert.equal(loaded.softThreshold, 150000);
     assert.equal(loaded.hardThreshold, 200000);
     assert.equal(loaded.injectMode, 'notify');
+    assert.equal(loaded.cacheExpireAction, 'compact');
     assert.equal(loaded.port, 47890);
   } finally {
     rmSync(dir, { recursive: true, force: true });

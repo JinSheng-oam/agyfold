@@ -63,56 +63,112 @@
       </div>
 
       <form id="settings-drawer" class="settings-drawer" autocomplete="off" hidden>
-        <div class="settings-grid">
-          <label class="field">
-            <span class="field-label">软阈值 (K)</span>
-            <input id="cfg-soft" class="input" type="number" min="1" max="5000" step="10" required />
-          </label>
-          <label class="field">
-            <span class="field-label">硬阈值 (K)</span>
-            <input id="cfg-hard" class="input" type="number" min="1" max="5000" step="10" required />
-          </label>
-          <label class="field">
-            <span class="field-label">Cache TTL (秒)</span>
-            <input id="cfg-ttl" class="input" type="number" min="30" max="7200" step="30" required />
-          </label>
-          <label class="field">
-            <span class="field-label">提前预警 (秒)</span>
-            <input id="cfg-warn-ahead" class="input" type="number" min="5" max="3600" step="5" required />
-          </label>
-          <label class="field">
-            <span class="field-label">最小缓存 (K)</span>
-            <input id="cfg-min-cache" class="input" type="number" min="0" max="5000" step="10" required />
-          </label>
-          <label class="field">
-            <span class="field-label">熔断倍率</span>
-            <input id="cfg-backoff" class="input" type="number" min="1.05" max="2.5" step="0.05" required />
-          </label>
-          <label class="field">
-            <span class="field-label">压缩兜底 (秒)</span>
-            <input id="cfg-compact-timeout" class="input" type="number" min="15" max="600" step="5" required />
-          </label>
-          <label class="field">
-            <span class="field-label">Hook 等待 (ms)</span>
-            <input id="cfg-hook-wait" class="input" type="number" min="1000" max="23000" step="1000" required />
+        <div class="settings-group">
+          <div class="group-title">上下文阈值</div>
+          <div class="settings-grid">
+            <label class="field">
+              <span class="field-label">软阈值 · 提醒</span>
+              <span class="input-unit">
+                <input id="cfg-soft" type="number" min="1" max="5000" step="1" required />
+                <span class="unit">K</span>
+              </span>
+            </label>
+            <label class="field">
+              <span class="field-label">硬阈值 · 自动压缩</span>
+              <span class="input-unit">
+                <input id="cfg-hard" type="number" min="1" max="5000" step="1" required />
+                <span class="unit">K</span>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div class="settings-divider"></div>
+
+        <div class="settings-group">
+          <div class="settings-row">
+            <span class="group-title">缓存即将过期</span>
+            <div id="cache-action-seg" class="segmented" role="radiogroup" aria-label="缓存过期动作">
+              <button class="seg-btn active" type="button" role="radio" aria-checked="true" data-cache-action="notify">仅通知</button>
+              <button class="seg-btn" type="button" role="radio" aria-checked="false" data-cache-action="compact">自动压缩</button>
+            </div>
+          </div>
+          <div class="settings-grid">
+            <label class="field">
+              <span class="field-label">缓存达到</span>
+              <span class="input-unit">
+                <input id="cfg-min-cache" type="number" min="0" max="5000" step="1" required />
+                <span class="unit">K</span>
+              </span>
+            </label>
+            <label class="field">
+              <span class="field-label">剩余不足</span>
+              <span class="input-unit">
+                <input id="cfg-warn-ahead" type="number" min="5" max="3600" step="1" required />
+                <span class="unit">秒</span>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div class="settings-divider"></div>
+
+        <div class="settings-group">
+          <div class="settings-row">
+            <span class="field-label-strong">压缩方式</span>
+            <div id="dispatch-mode-seg" class="segmented" role="radiogroup" aria-label="压缩方式">
+              <button class="seg-btn active" type="button" role="radio" aria-checked="true" data-dispatch="auto">自动</button>
+              <button class="seg-btn" type="button" role="radio" aria-checked="false" data-dispatch="agentapi">CLI</button>
+              <button class="seg-btn" type="button" role="radio" aria-checked="false" data-dispatch="notify">仅提醒</button>
+            </div>
+          </div>
+          <label class="toggle-row">
+            <span>桌面通知</span>
+            <input id="cfg-notify" type="checkbox" class="switch-input" />
+            <span class="switch-track" aria-hidden="true"></span>
           </label>
         </div>
 
         <div class="settings-divider"></div>
 
-        <div class="settings-row">
-          <span class="field-label">触发方式</span>
-          <div id="inject-mode-seg" class="segmented" role="radiogroup" aria-label="触发方式">
-            <button class="seg-btn active" type="button" role="radio" aria-checked="true" data-mode="userMessage">自动注入</button>
-            <button class="seg-btn" type="button" role="radio" aria-checked="false" data-mode="notify">仅提醒</button>
+        <details class="settings-advanced">
+          <summary class="advanced-summary">
+            <span>高级参数</span>
+            <svg class="advanced-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 6l4 4 4-4"/>
+            </svg>
+          </summary>
+          <div class="settings-grid advanced-grid">
+            <label class="field">
+              <span class="field-label">Cache TTL</span>
+              <span class="input-unit">
+                <input id="cfg-ttl" type="number" min="30" max="7200" step="1" required />
+                <span class="unit">秒</span>
+              </span>
+            </label>
+            <label class="field">
+              <span class="field-label">熔断倍率</span>
+              <span class="input-unit">
+                <input id="cfg-backoff" type="number" min="1.05" max="2.5" step="0.05" required />
+                <span class="unit">×</span>
+              </span>
+            </label>
+            <label class="field">
+              <span class="field-label">压缩兜底</span>
+              <span class="input-unit">
+                <input id="cfg-compact-timeout" type="number" min="15" max="600" step="1" required />
+                <span class="unit">秒</span>
+              </span>
+            </label>
+            <label class="field">
+              <span class="field-label">Hook 等待</span>
+              <span class="input-unit">
+                <input id="cfg-hook-wait" type="number" min="1000" max="23000" step="500" required />
+                <span class="unit">ms</span>
+              </span>
+            </label>
           </div>
-        </div>
-
-        <label class="toggle-row">
-          <span>桌面通知</span>
-          <input id="cfg-notify" type="checkbox" class="switch-input" />
-          <span class="switch-track" aria-hidden="true"></span>
-        </label>
+        </details>
 
         <div class="settings-footer">
           <button id="save-settings-btn" class="btn btn-primary btn-sm" type="submit">保存并生效</button>

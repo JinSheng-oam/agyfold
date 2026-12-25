@@ -117,6 +117,7 @@ test('normalizeTopbarPayload shapes sessions and config cleanly', () => {
   assert.equal(payload.bridgePort, 51234);
   assert.equal(payload.config.softThreshold, 180000);
   assert.equal(payload.config.hardThreshold, 220000);
+  assert.equal(payload.config.cacheExpireAction, 'notify');
   assert.deepEqual(payload.history, []);
   assert.equal(payload.sessions.length, 1);
   assert.equal(payload.sessions[0].queue.length, 1);

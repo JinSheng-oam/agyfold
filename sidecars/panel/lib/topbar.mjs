@@ -353,6 +353,7 @@ export function normalizeTopbarPayload(snapshot, bridge = {}) {
       cacheTtlSec: Number(cfg.cacheTtlSec || 300),
       cacheWarnAheadSec: Number(cfg.cacheWarnAheadSec || 60),
       minCachedTokens: Number(cfg.minCachedTokens ?? 50000),
+      cacheExpireAction: cfg.cacheExpireAction === 'compact' ? 'compact' : 'notify',
       compactingTimeoutSec: Number(cfg.compactingTimeoutSec || 90),
       hookWaitTimeoutMs: Number(cfg.hookWaitTimeoutMs || 20000),
       enableDesktopNotify: cfg.enableDesktopNotify !== false,

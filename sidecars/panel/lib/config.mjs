@@ -10,6 +10,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   cacheTtlSec: 300,
   cacheWarnAheadSec: 60,
   minCachedTokens: 50000,
+  cacheExpireAction: 'notify', // 'notify' | 'compact'
   compactingTimeoutSec: 90,
   hookWaitTimeoutMs: 20000,
   enableDesktopNotify: true,
@@ -93,6 +94,12 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     5_000_000,
     DEFAULT_CONFIG.minCachedTokens
   );
+  const cacheExpireAction =
+    src.cacheExpireAction === 'compact' || src.cacheExpireAction === 'notify'
+      ? src.cacheExpireAction
+      : base.cacheExpireAction === 'compact'
+        ? 'compact'
+        : 'notify';
   const compactingTimeoutSec = clampInt(
     src.compactingTimeoutSec ?? base.compactingTimeoutSec,
     15,
@@ -150,6 +157,7 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     cacheTtlSec,
     cacheWarnAheadSec,
     minCachedTokens,
+    cacheExpireAction,
     compactingTimeoutSec,
     hookWaitTimeoutMs,
     enableDesktopNotify,

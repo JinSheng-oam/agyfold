@@ -72,6 +72,7 @@ function mountAgyFoldTopbar(config) {
       cacheTtlSec: 300,
       cacheWarnAheadSec: 60,
       minCachedTokens: 50000,
+      cacheExpireAction: 'notify',
       compactingTimeoutSec: 90,
       hookWaitTimeoutMs: 20000,
       enableDesktopNotify: true,
@@ -353,30 +354,56 @@ function mountAgyFoldTopbar(config) {
       </div>
     </div>
     <form class="settings-drawer" data-role="settings" autocomplete="off" hidden>
-      <div class="settings-grid">
-        <label class="field"><span class="field-label">软阈值 (K)</span><input class="input" data-cfg="softThreshold" type="number" min="1" max="5000" required /></label>
-        <label class="field"><span class="field-label">硬阈值 (K)</span><input class="input" data-cfg="hardThreshold" type="number" min="1" max="5000" required /></label>
-        <label class="field"><span class="field-label">Cache TTL (秒)</span><input class="input" data-cfg="cacheTtlSec" type="number" min="30" max="7200" required /></label>
-        <label class="field"><span class="field-label">提前预警 (秒)</span><input class="input" data-cfg="cacheWarnAheadSec" type="number" min="5" max="3600" required /></label>
-        <label class="field"><span class="field-label">最小缓存 (K)</span><input class="input" data-cfg="minCachedTokens" type="number" min="0" max="5000" required /></label>
-        <label class="field"><span class="field-label">熔断倍率</span><input class="input" data-cfg="backoffRatio" type="number" min="1.05" max="2.5" step="0.05" required /></label>
-        <label class="field"><span class="field-label">压缩兜底 (秒)</span><input class="input" data-cfg="compactingTimeoutSec" type="number" min="15" max="600" required /></label>
-        <label class="field"><span class="field-label">Hook 等待 (ms)</span><input class="input" data-cfg="hookWaitTimeoutMs" type="number" min="1000" max="23000" step="1000" required /></label>
-      </div>
-      <div class="settings-divider"></div>
-      <div class="settings-row">
-        <span class="field-label">触发方式</span>
-        <div class="segmented" data-role="dispatch-seg">
-          <button class="seg-btn active" type="button" data-dispatch="auto">自动</button>
-          <button class="seg-btn" type="button" data-dispatch="agentapi">CLI</button>
-          <button class="seg-btn" type="button" data-dispatch="notify">仅提醒</button>
+      <div class="settings-group">
+        <div class="group-title">上下文阈值</div>
+        <div class="settings-grid">
+          <label class="field"><span class="field-label">软阈值 · 提醒</span><span class="input-unit"><input data-cfg="softThreshold" type="number" min="1" max="5000" step="1" required /><span class="unit">K</span></span></label>
+          <label class="field"><span class="field-label">硬阈值 · 自动压缩</span><span class="input-unit"><input data-cfg="hardThreshold" type="number" min="1" max="5000" step="1" required /><span class="unit">K</span></span></label>
         </div>
       </div>
-      <label class="toggle-row">
-        <span>桌面通知</span>
-        <input type="checkbox" class="switch-input" data-cfg="enableDesktopNotify" />
-        <span class="switch-track" aria-hidden="true"></span>
-      </label>
+      <div class="settings-divider"></div>
+      <div class="settings-group">
+        <div class="settings-row">
+          <span class="group-title">缓存即将过期</span>
+          <div class="segmented" data-role="cache-action-seg">
+            <button class="seg-btn active" type="button" data-cache-action="notify">仅通知</button>
+            <button class="seg-btn" type="button" data-cache-action="compact">自动压缩</button>
+          </div>
+        </div>
+        <div class="settings-grid">
+          <label class="field"><span class="field-label">缓存达到</span><span class="input-unit"><input data-cfg="minCachedTokens" type="number" min="0" max="5000" step="1" required /><span class="unit">K</span></span></label>
+          <label class="field"><span class="field-label">剩余不足</span><span class="input-unit"><input data-cfg="cacheWarnAheadSec" type="number" min="5" max="3600" step="1" required /><span class="unit">秒</span></span></label>
+        </div>
+      </div>
+      <div class="settings-divider"></div>
+      <div class="settings-group">
+        <div class="settings-row">
+          <span class="field-label">压缩方式</span>
+          <div class="segmented" data-role="dispatch-seg">
+            <button class="seg-btn active" type="button" data-dispatch="auto">自动</button>
+            <button class="seg-btn" type="button" data-dispatch="agentapi">CLI</button>
+            <button class="seg-btn" type="button" data-dispatch="notify">仅提醒</button>
+          </div>
+        </div>
+        <label class="toggle-row">
+          <span>桌面通知</span>
+          <input type="checkbox" class="switch-input" data-cfg="enableDesktopNotify" />
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+      </div>
+      <div class="settings-divider"></div>
+      <details class="settings-advanced">
+        <summary class="advanced-summary">
+          <span>高级参数</span>
+          <svg class="advanced-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+        </summary>
+        <div class="settings-grid advanced-grid">
+          <label class="field"><span class="field-label">Cache TTL</span><span class="input-unit"><input data-cfg="cacheTtlSec" type="number" min="30" max="7200" step="1" required /><span class="unit">秒</span></span></label>
+          <label class="field"><span class="field-label">熔断倍率</span><span class="input-unit"><input data-cfg="backoffRatio" type="number" min="1.05" max="2.5" step="0.05" required /><span class="unit">×</span></span></label>
+          <label class="field"><span class="field-label">压缩兜底</span><span class="input-unit"><input data-cfg="compactingTimeoutSec" type="number" min="15" max="600" step="1" required /><span class="unit">秒</span></span></label>
+          <label class="field"><span class="field-label">Hook 等待</span><span class="input-unit"><input data-cfg="hookWaitTimeoutMs" type="number" min="1000" max="23000" step="500" required /><span class="unit">ms</span></span></label>
+        </div>
+      </details>
       <div class="settings-footer">
         <button class="btn btn-primary" style="flex:0 0 auto" type="submit" data-role="save-settings">保存并生效</button>
       </div>
@@ -391,6 +418,7 @@ function mountAgyFoldTopbar(config) {
     historyCount: popEl.querySelector('[data-role="history-count"]'),
     settingsBtn: popEl.querySelector('[data-action="settings"]'),
     settingsForm: popEl.querySelector('[data-role="settings"]'),
+    cacheActionSeg: popEl.querySelector('[data-role="cache-action-seg"]'),
     dispatchSeg: popEl.querySelector('[data-role="dispatch-seg"]'),
     saveSettingsBtn: popEl.querySelector('[data-role="save-settings"]'),
     banner: popEl.querySelector('[data-role="banner"]'),
@@ -432,6 +460,10 @@ function mountAgyFoldTopbar(config) {
     setVal('hookWaitTimeoutMs', cfg.hookWaitTimeoutMs || 20000);
     const notifyEl = refs.settingsForm.querySelector('[data-cfg="enableDesktopNotify"]');
     if (notifyEl) notifyEl.checked = cfg.enableDesktopNotify !== false;
+    const cacheAction = cfg.cacheExpireAction === 'compact' ? 'compact' : 'notify';
+    for (const b of refs.cacheActionSeg.querySelectorAll('.seg-btn')) {
+      b.classList.toggle('active', b.dataset.cacheAction === cacheAction);
+    }
     const mode =
       cfg.dispatchMode === 'notify' || cfg.injectMode === 'notify'
         ? 'notify'
@@ -740,6 +772,8 @@ function mountAgyFoldTopbar(config) {
     const form = e.target;
     if (form === refs.settingsForm) {
       const getNum = (k) => Number(refs.settingsForm.querySelector(`[data-cfg="${k}"]`)?.value);
+      const activeCacheBtn = refs.cacheActionSeg.querySelector('.seg-btn.active');
+      const cacheExpireAction = activeCacheBtn?.dataset?.cacheAction === 'compact' ? 'compact' : 'notify';
       const activeModeBtn = refs.dispatchSeg.querySelector('.seg-btn.active');
       const dispatchMode = activeModeBtn?.dataset?.dispatch || 'auto';
       const payload = {
@@ -748,6 +782,7 @@ function mountAgyFoldTopbar(config) {
         cacheTtlSec: getNum('cacheTtlSec'),
         cacheWarnAheadSec: getNum('cacheWarnAheadSec'),
         minCachedTokens: getNum('minCachedTokens') * 1000,
+        cacheExpireAction,
         backoffRatio: getNum('backoffRatio'),
         compactingTimeoutSec: getNum('compactingTimeoutSec'),
         hookWaitTimeoutMs: getNum('hookWaitTimeoutMs'),
@@ -782,6 +817,13 @@ function mountAgyFoldTopbar(config) {
     if (tabBtn) {
       st.tab = tabBtn.dataset.tab;
       renderPopover();
+      return;
+    }
+    const cacheBtn = e.target.closest('[data-cache-action]');
+    if (cacheBtn) {
+      for (const b of refs.cacheActionSeg.querySelectorAll('.seg-btn')) {
+        b.classList.toggle('active', b === cacheBtn);
+      }
       return;
     }
     const dispBtn = e.target.closest('[data-dispatch]');

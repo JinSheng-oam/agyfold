@@ -7,7 +7,8 @@
     focusDrafts: new Map(),
     busyIds: new Set(),
     settingsOpen: false,
-    injectMode: 'userMessage',
+    cacheExpireAction: 'notify',
+    dispatchMode: 'auto',
     eventSource: null,
     sseEverOpened: false,
     reconnectTimer: null,
@@ -40,7 +41,8 @@
     cfgCompactTimeout: document.getElementById('cfg-compact-timeout'),
     cfgHookWait: document.getElementById('cfg-hook-wait'),
     cfgNotify: document.getElementById('cfg-notify'),
-    injectModeSeg: document.getElementById('inject-mode-seg'),
+    cacheActionSeg: document.getElementById('cache-action-seg'),
+    dispatchModeSeg: document.getElementById('dispatch-mode-seg'),
     saveSettingsBtn: document.getElementById('save-settings-btn'),
   };
 
@@ -129,9 +131,20 @@
     els.cfgCompactTimeout.value = cfg.compactingTimeoutSec;
     els.cfgHookWait.value = cfg.hookWaitTimeoutMs;
     els.cfgNotify.checked = Boolean(cfg.enableDesktopNotify);
-    state.injectMode = cfg.injectMode === 'notify' ? 'notify' : 'userMessage';
-    for (const btn of els.injectModeSeg.querySelectorAll('.seg-btn')) {
-      const active = btn.dataset.mode === state.injectMode;
+    state.cacheExpireAction = cfg.cacheExpireAction === 'compact' ? 'compact' : 'notify';
+    for (const btn of els.cacheActionSeg.querySelectorAll('.seg-btn')) {
+      const active = btn.dataset.cacheAction === state.cacheExpireAction;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-checked', String(active));
+    }
+    state.dispatchMode =
+      cfg.dispatchMode === 'notify' || cfg.injectMode === 'notify'
+        ? 'notify'
+        : cfg.dispatchMode === 'agentapi'
+          ? 'agentapi'
+          : 'auto';
+    for (const btn of els.dispatchModeSeg.querySelectorAll('.seg-btn')) {
+      const active = btn.dataset.dispatch === state.dispatchMode;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-checked', String(active));
     }
@@ -484,11 +497,22 @@
       }
     });
 
-    els.injectModeSeg.addEventListener('click', (e) => {
+    els.cacheActionSeg.addEventListener('click', (e) => {
       const btn = e.target.closest('.seg-btn');
       if (!btn) return;
-      state.injectMode = btn.dataset.mode;
-      for (const b of els.injectModeSeg.querySelectorAll('.seg-btn')) {
+      state.cacheExpireAction = btn.dataset.cacheAction;
+      for (const b of els.cacheActionSeg.querySelectorAll('.seg-btn')) {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-checked', String(active));
+      }
+    });
+
+    els.dispatchModeSeg.addEventListener('click', (e) => {
+      const btn = e.target.closest('.seg-btn');
+      if (!btn) return;
+      state.dispatchMode = btn.dataset.dispatch;
+      for (const b of els.dispatchModeSeg.querySelectorAll('.seg-btn')) {
         const active = b === btn;
         b.classList.toggle('active', active);
         b.setAttribute('aria-checked', String(active));
@@ -505,10 +529,12 @@
           cacheTtlSec: Number(els.cfgTtl.value),
           cacheWarnAheadSec: Number(els.cfgWarnAhead.value),
           minCachedTokens: Number(els.cfgMinCache.value) * 1000,
+          cacheExpireAction: state.cacheExpireAction,
           backoffRatio: Number(els.cfgBackoff.value),
           compactingTimeoutSec: Number(els.cfgCompactTimeout.value),
           hookWaitTimeoutMs: Number(els.cfgHookWait.value),
-          injectMode: state.injectMode,
+          dispatchMode: state.dispatchMode,
+          injectMode: state.dispatchMode === 'notify' ? 'notify' : 'userMessage',
           enableDesktopNotify: els.cfgNotify.checked,
         };
         const res = await api('POST', '/api/config', payload);
