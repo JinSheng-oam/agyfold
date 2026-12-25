@@ -509,8 +509,10 @@ function mountAgyFoldTopbar(config) {
         });
         st.sessions = res.snapshot?.sessions || st.sessions;
         setBanner(
-          res.immediate ? `已就绪：${res.task.command}` : `已排队（第 ${res.queueLength} 位）`,
-          'ok'
+          res.immediate
+            ? `已入队：下次发消息尝试注入，或复制 ${res.task.command}`
+            : `已排队（第 ${res.queueLength} 位），本轮结束后触发`,
+          'info'
         );
       } catch (err) {
         setBanner(err.message, 'error');

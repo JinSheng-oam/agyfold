@@ -110,7 +110,7 @@ test('full enqueue -> post inject -> concurrent pre wait -> release flow works o
     assert.equal(qRes.status, 200);
     assert.equal(qRes.data.immediate, false);
 
-    // Turn ends -> PostInvocation injects /compact and switches to COMPACTING
+    // Turn ends -> PostInvocation injects /compact with force_continue and switches to COMPACTING
     const post1 = await runGate({
       argEvent: 'post',
       port,
@@ -118,6 +118,7 @@ test('full enqueue -> post inject -> concurrent pre wait -> release flow works o
     });
     assert.deepEqual(post1, {
       injectSteps: [{ userMessage: '/compact 保留迁移脚本' }],
+      terminationBehavior: 'force_continue',
     });
 
     // Concurrent PreInvocation arrives while COMPACTING -> blocks until compaction ends

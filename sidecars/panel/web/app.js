@@ -406,9 +406,9 @@
       state.focusOpen.delete(conversationId);
       if (res.snapshot) applySnapshot(res.snapshot);
       if (res.immediate) {
-        showBanner(`已就绪：${res.task.command}`, 'ok', 4000);
+        showBanner(`已入队：下次发消息时尝试注入，或点复制粘贴 ${res.task.command}`, 'info', 5500);
       } else {
-        showBanner(`已排队（第 ${res.queueLength} 位）`, 'info', 3000);
+        showBanner(`已排队（第 ${res.queueLength} 位），本轮结束后自动触发`, 'info', 4000);
       }
     } catch (err) {
       showBanner(err.message, 'error', 5000);

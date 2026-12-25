@@ -12,6 +12,7 @@ import {
   stopTopbarLoop,
   syncTopbarNow,
 } from './lib/topbar.mjs';
+import { readTranscriptSnapshot } from './lib/transcript-parser.mjs';
 import { SessionTranscriptWatcher } from './lib/watcher.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -131,7 +132,22 @@ export function createAgyFoldRuntime({
   const watcher = enableWatcher ? new SessionTranscriptWatcher({ manager, geminiDir }) : null;
   /** @type {Set<import('node:http').ServerResponse>} */
   const sseClients = new Set();
+  /** @type {Array<object>} */
+  const recentHookEvents = [];
   let tickTimer = null;
+
+  function logHookEvent(event, payload, decision) {
+    recentHookEvents.unshift({
+      at: Date.now(),
+      event,
+      shortId: String(payload?.conversationId || '').slice(0, 8),
+      invocationNum: payload?.invocationNum ?? null,
+      action: decision?.action || 'proceed',
+      command: decision?.command || '',
+      state: decision?.state || '',
+    });
+    if (recentHookEvents.length > 25) recentHookEvents.length = 25;
+  }
 
   function broadcastEvent(eventName, data) {
     if (sseClients.size === 0) return;
@@ -320,23 +336,28 @@ export function createAgyFoldRuntime({
         });
       }
 
+      if (pathname === '/api/hooks/recent' && method === 'GET') {
+        return jsonPayload({ ok: true, events: recentHookEvents });
+      }
+
       // --- Hook endpoints (strict protojson-compatible payloads) ---
       if (pathname === '/api/hook/session-start' && method === 'POST') {
         if (body?.conversationId) {
           manager.handlePreInvocation({ ...body, invocationNum: -1 });
           manager.handleStop(body);
         }
+        logHookEvent('SessionStart', body, { action: 'proceed' });
         return jsonPayload({});
       }
 
       if (pathname === '/api/hook/pre' && method === 'POST') {
         const decision = manager.handlePreInvocation(body || {});
+        logHookEvent('PreInvocation', body, decision);
         if (decision.action === 'wait') {
           const waited = await manager.waitForCompactingDone(
             body?.conversationId,
             decision.waitTimeoutMs
           );
-          // Re-check after compacting finishes
           return jsonPayload({
             ok: true,
             action: 'proceed',
@@ -359,7 +380,21 @@ export function createAgyFoldRuntime({
       }
 
       if (pathname === '/api/hook/post' && method === 'POST') {
-        const decision = manager.handlePostInvocation(body || {});
+        // Avoid stale 300ms-debounced lastPlannerHasToolCalls when a compaction task is queued
+        const postPayload = { ...(body || {}) };
+        const convId = manager.resolveConversationId(postPayload.conversationId);
+        const existing = convId ? manager.sessions.get(convId) : null;
+        if (existing && existing.queue.length > 0) {
+          const livePath = postPayload.transcriptPath || existing.transcriptPath;
+          if (livePath) {
+            const snap = readTranscriptSnapshot(livePath, { tailBytes: 16 * 1024 });
+            if (snap && snap.lastPlannerHasToolCalls === false) {
+              postPayload.turnEnding = true;
+            }
+          }
+        }
+        const decision = manager.handlePostInvocation(postPayload);
+        logHookEvent('PostInvocation', postPayload, decision);
         if (decision.action === 'inject' && decision.command) {
           return jsonPayload({
             ok: true,
@@ -367,6 +402,7 @@ export function createAgyFoldRuntime({
             command: decision.command,
             hookResponse: {
               injectSteps: [{ userMessage: decision.command }],
+              terminationBehavior: 'force_continue',
             },
           });
         }
@@ -375,6 +411,7 @@ export function createAgyFoldRuntime({
 
       if (pathname === '/api/hook/stop' && method === 'POST') {
         const decision = manager.handleStop(body || {});
+        logHookEvent('Stop', body, decision);
         return jsonPayload({ ok: true, action: decision.action, hookResponse: {} });
       }
 

@@ -190,3 +190,45 @@ test('FIFO queue respects order and compacting watchdog auto-unlocks after timeo
   const second = manager.handlePostInvocation({ conversationId: id, turnEnding: true });
   assert.equal(second.command, '/compact second focus');
 });
+
+test('detected manual CHECKPOINT records before/after tokens in audit history', () => {
+  const { manager, history } = makeManager();
+  const id = 'conv-manual-cp';
+
+  manager.ingestTranscriptUpdate(
+    id,
+    {
+      usage: { totalInputTokens: 200000, uncachedInputTokens: 5000, cachedTokens: 195000, stepIndex: 10 },
+    },
+    { isInitialSeed: true }
+  );
+
+  // Manual /compact creates a CHECKPOINT line (usage on checkpoint is pre-compact summary input)
+  manager.ingestTranscriptUpdate(
+    id,
+    {
+      checkpoint: {
+        stepIndex: 11,
+        timestampMs: 1_700_000_010_000,
+        usage: { totalInputTokens: 210000, type: 'CHECKPOINT' },
+      },
+      usage: { totalInputTokens: 210000, uncachedInputTokens: 4000, cachedTokens: 206000, stepIndex: 11, type: 'CHECKPOINT' },
+    },
+    { isInitialSeed: false }
+  );
+  assert.equal(history.length, 0);
+
+  // Next PLANNER_RESPONSE carries true post-compaction token count
+  manager.ingestTranscriptUpdate(
+    id,
+    {
+      usage: { totalInputTokens: 52500, uncachedInputTokens: 2500, cachedTokens: 50000, stepIndex: 12, type: 'PLANNER_RESPONSE' },
+    },
+    { isInitialSeed: false }
+  );
+  assert.equal(history.length, 1);
+  assert.equal(history[0].source, 'detected');
+  assert.equal(history[0].beforeTokens, 210000);
+  assert.equal(history[0].afterTokens, 52500);
+  assert.equal(history[0].savedRatio, 75);
+});

@@ -720,17 +720,25 @@ export class SessionQueueManager extends EventEmitter {
 
     const cp = snapshot.checkpoint;
     if (cp && cp.stepIndex > session.lastCheckpointStep) {
-      const prevCp = session.lastCheckpointStep;
       session.lastCheckpointStep = cp.stepIndex;
-      // Ignore the initial historic checkpoint when loading an old session for the first time
-      if (prevCp >= 0 || session.state === SessionState.COMPACTING) {
-        if (session.state === SessionState.COMPACTING) {
-          this._completeCompaction(session, {
-            postTokens: snapshot.usage?.totalInputTokens ?? null,
-            status: 'completed',
-          });
-          changed = true;
-        }
+      if (session.state === SessionState.COMPACTING) {
+        this._completeCompaction(session, {
+          postTokens: snapshot.usage?.totalInputTokens ?? null,
+          status: 'completed',
+        });
+        changed = true;
+      } else if (!meta.isInitialSeed) {
+        // Record manual / host-triggered CHECKPOINT compaction in audit history
+        const beforeTokens =
+          cp.usage?.totalInputTokens || session.totalInputTokens || 0;
+        session.awaitingPostCompactCheck = {
+          startedAt: cp.timestampMs || ts,
+          finishedAt: ts,
+          source: 'detected',
+          focus: '',
+          beforeTokens,
+        };
+        changed = true;
       }
     }
 
@@ -764,7 +772,8 @@ export class SessionQueueManager extends EventEmitter {
         changed = true;
 
         // If awaiting post-compaction token confirmation, finalize anti-loop check now
-        if (session.awaitingPostCompactCheck) {
+        // Wait for a step AFTER the checkpoint itself so we measure true post-compaction tokens
+        if (session.awaitingPostCompactCheck && usage.type !== 'CHECKPOINT') {
           const pending = session.awaitingPostCompactCheck;
           session.awaitingPostCompactCheck = false;
           this._finalizePostCompactCheck(session, pending, usage.totalInputTokens, ts);
