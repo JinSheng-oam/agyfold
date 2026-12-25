@@ -1,0 +1,17 @@
+{
+  "name": "agyfold",
+  "displayName": "AgyFold",
+  "version": "0.1.0",
+  "description": "Lightweight context scheduling and prompt cache guard for Google Antigravity: FIFO compaction queue, soft/hard token thresholds with anti-loop backoff, and cache TTL expiry alerts.",
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/JinSheng-oam/agyfold",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JinSheng-oam/agyfold"
+  },
+  "suggestedPrompts": [
+    "/fold 保留当前报错堆栈与已修改文件清单",
+    "/fold 总结核心架构决策并压缩历史探索输出",
+    "/fold status"
+  ]
+}

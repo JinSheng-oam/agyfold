@@ -1,0 +1,192 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { SessionQueueManager, SessionState } from '../sidecars/panel/lib/queue-manager.mjs';
+
+function makeManager(overrides = {}) {
+  let clock = 1_700_000_000_000;
+  const alerts = [];
+  const history = [];
+  const manager = new SessionQueueManager({
+    config: {
+      softThreshold: 180000,
+      hardThreshold: 220000,
+      backoffRatio: 1.15,
+      cacheTtlSec: 300,
+      cacheWarnAheadSec: 60,
+      minCachedTokens: 50000,
+      compactingTimeoutSec: 90,
+      hookWaitTimeoutMs: 20000,
+      autoInjectCompact: true,
+      injectMode: 'userMessage',
+      ...overrides,
+    },
+    now: () => clock,
+    onAlert: (a) => alerts.push(a),
+    onHistoryChange: (h) => {
+      history.length = 0;
+      history.push(...h);
+    },
+  });
+  return {
+    manager,
+    alerts,
+    history,
+    advance: (ms) => {
+      clock += ms;
+    },
+    now: () => clock,
+  };
+}
+
+test('soft threshold warns once per crossing and resets only after falling below hysteresis', () => {
+  const { manager, alerts } = makeManager();
+  const id = 'conv-soft';
+
+  manager.ingestTranscriptUpdate(id, {
+    usage: { totalInputTokens: 185000, uncachedInputTokens: 10000, cachedTokens: 175000, stepIndex: 1 },
+  });
+  manager.ingestTranscriptUpdate(id, {
+    usage: { totalInputTokens: 195000, uncachedInputTokens: 10000, cachedTokens: 185000, stepIndex: 2 },
+  });
+  assert.equal(alerts.filter((a) => a.type === 'soft-threshold').length, 1);
+
+  // Still above 180k*0.9 = 162k -> stays suppressed
+  manager.ingestTranscriptUpdate(id, {
+    usage: { totalInputTokens: 170000, uncachedInputTokens: 10000, cachedTokens: 160000, stepIndex: 3 },
+  });
+  manager.ingestTranscriptUpdate(id, {
+    usage: { totalInputTokens: 186000, uncachedInputTokens: 10000, cachedTokens: 176000, stepIndex: 4 },
+  });
+  assert.equal(alerts.filter((a) => a.type === 'soft-threshold').length, 1);
+
+  // Drops below 162k -> rearms
+  manager.ingestTranscriptUpdate(id, {
+    usage: { totalInputTokens: 150000, uncachedInputTokens: 10000, cachedTokens: 140000, stepIndex: 5 },
+  });
+  manager.ingestTranscriptUpdate(id, {
+    usage: { totalInputTokens: 188000, uncachedInputTokens: 10000, cachedTokens: 178000, stepIndex: 6 },
+  });
+  assert.equal(alerts.filter((a) => a.type === 'soft-threshold').length, 2);
+});
+
+test('hard threshold auto-enqueues and anti-loop backoff raises threshold by 15% when post-compact tokens remain high', () => {
+  const { manager, alerts, history } = makeManager();
+  const id = 'conv-hard';
+
+  // Trigger hard threshold
+  manager.ingestTranscriptUpdate(id, {
+    usage: { totalInputTokens: 225000, uncachedInputTokens: 5000, cachedTokens: 220000, stepIndex: 1 },
+  });
+  const s1 = manager.getSnapshot().sessions[0];
+  assert.equal(s1.queue.length, 1);
+  assert.equal(s1.queue[0].source, 'auto');
+  assert.equal(alerts.filter((a) => a.type === 'hard-threshold').length, 1);
+
+  // Turn ends -> hook injects /compact and enters COMPACTING
+  const post = manager.handlePostInvocation({ conversationId: id, turnEnding: true });
+  assert.equal(post.action, 'inject');
+  assert.equal(post.command, '/compact');
+  assert.equal(manager.getSnapshot().sessions[0].state, SessionState.COMPACTING);
+
+  // Compaction finishes but context is STILL 224K -> backoff triggered (+15% = 253K)
+  manager.handlePostInvocation({ conversationId: id });
+  manager.ingestTranscriptUpdate(id, {
+    usage: { totalInputTokens: 224000, uncachedInputTokens: 4000, cachedTokens: 220000, stepIndex: 2 },
+  });
+  const s2 = manager.getSnapshot().sessions[0];
+  assert.equal(s2.state, SessionState.IDLE);
+  assert.equal(s2.backoffActive, true);
+  assert.equal(s2.backoffLevel, 1);
+  assert.equal(s2.effectiveHardThreshold, Math.round(220000 * 1.15));
+  assert.equal(s2.queue.length, 0); // NO infinite re-enqueue!
+  assert.equal(history[0].status, 'backoff');
+
+  // Drop below baseline reset ratio -> backoff clears
+  manager.ingestTranscriptUpdate(id, {
+    usage: { totalInputTokens: 100000, uncachedInputTokens: 4000, cachedTokens: 96000, stepIndex: 3 },
+  });
+  const s3 = manager.getSnapshot().sessions[0];
+  assert.equal(s3.backoffActive, false);
+  assert.equal(s3.backoffLevel, 0);
+  assert.equal(s3.effectiveHardThreshold, 220000);
+});
+
+test('cache warning fires only when IDLE, cachedTokens >= threshold, and remaining <= warnAhead', () => {
+  const { manager, alerts, advance, now } = makeManager();
+  const id = 'conv-cache';
+
+  // Enough cache, fresh timestamp
+  manager.ingestTranscriptUpdate(id, {
+    usage: {
+      totalInputTokens: 90000,
+      uncachedInputTokens: 5000,
+      cachedTokens: 85000,
+      timestampMs: now(),
+      stepIndex: 1,
+    },
+  });
+  assert.equal(alerts.filter((a) => a.type === 'cache-warn').length, 0);
+
+  // Move to 250s elapsed (50s remaining <= 60s), while BUSY -> should NOT warn
+  manager.handlePreInvocation({ conversationId: id, invocationNum: 0 });
+  advance(250_000);
+  manager.tick();
+  assert.equal(alerts.filter((a) => a.type === 'cache-warn').length, 0);
+
+  // Turn ends -> IDLE -> fires once
+  manager.handleStop({ conversationId: id });
+  // wait: handleStop refreshes lastRequestAt; set older timestamp via tick test
+  manager.ingestTranscriptUpdate(id, {
+    usage: {
+      totalInputTokens: 92000,
+      uncachedInputTokens: 5000,
+      cachedTokens: 87000,
+      timestampMs: now() - 250_000,
+      stepIndex: 2,
+    },
+  });
+  // Reset lastRequestAt directly through a fresh session test:
+  const m2 = makeManager();
+  m2.manager.ingestTranscriptUpdate('c2', {
+    usage: {
+      totalInputTokens: 90000,
+      uncachedInputTokens: 5000,
+      cachedTokens: 85000,
+      timestampMs: m2.now(),
+      stepIndex: 1,
+    },
+  });
+  m2.advance(255_000);
+  m2.manager.tick();
+  assert.equal(m2.alerts.filter((a) => a.type === 'cache-warn').length, 1);
+  m2.advance(5_000);
+  m2.manager.tick();
+  assert.equal(m2.alerts.filter((a) => a.type === 'cache-warn').length, 1);
+});
+
+test('FIFO queue respects order and compacting watchdog auto-unlocks after timeout', async () => {
+  const { manager, alerts, history, advance } = makeManager({ compactingTimeoutSec: 60 });
+  const id = 'conv-fifo';
+
+  manager.enqueue(id, { source: 'manual', focus: 'first focus' });
+  manager.enqueue(id, { source: 'manual', focus: 'second focus' });
+
+  const first = manager.handlePostInvocation({ conversationId: id, turnEnding: true });
+  assert.equal(first.action, 'inject');
+  assert.equal(first.command, '/compact first focus');
+  assert.equal(manager.getSnapshot().sessions[0].state, SessionState.COMPACTING);
+
+  // Waiter should unblock when watchdog times out
+  const waitPromise = manager.waitForCompactingDone(id, 5000);
+  advance(61_000);
+  manager.tick();
+  const waitRes = await waitPromise;
+  assert.equal(waitRes.released, true);
+  assert.equal(manager.getSnapshot().sessions[0].state, SessionState.IDLE);
+  assert.equal(history[0].status, 'timeout');
+  assert.equal(alerts.some((a) => a.type === 'compacting-timeout'), true);
+
+  // Next queued task is preserved in FIFO order
+  const second = manager.handlePostInvocation({ conversationId: id, turnEnding: true });
+  assert.equal(second.command, '/compact second focus');
+});

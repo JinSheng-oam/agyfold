@@ -1,0 +1,18 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "AgyFold",
+  "description": "Session compaction queue, token threshold alerts, and prompt cache TTL guard.",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "AgyFold",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "AgyFold"
+      }
+    ]
+  }
+}

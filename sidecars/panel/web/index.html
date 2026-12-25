@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgyFold</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="top-bar">
+      <div class="brand-row">
+        <div class="brand">
+          <svg class="brand-icon" viewBox="0 0 128 128" width="16" height="16" fill="none" aria-hidden="true">
+            <rect x="16" y="16" width="96" height="96" rx="22" stroke="currentColor" stroke-width="10"/>
+            <path d="M36 42h56M44 64h40M52 86h24" stroke="currentColor" stroke-width="10" stroke-linecap="round"/>
+          </svg>
+          <span class="brand-name">AgyFold</span>
+          <span id="conn-dot" class="conn-dot connecting" title="连接中" aria-label="连接状态"></span>
+        </div>
+
+        <div class="top-actions">
+          <div id="view-tabs" class="segmented" role="tablist" aria-label="视图切换">
+            <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-tab="sessions">
+              <span>会话</span>
+              <span id="tab-sessions-count" class="tab-badge">0</span>
+            </button>
+            <button class="seg-btn" type="button" role="tab" aria-selected="false" data-tab="history">
+              <span>记录</span>
+              <span id="tab-history-count" class="tab-badge" hidden>0</span>
+            </button>
+          </div>
+          <button
+            id="settings-toggle"
+            class="btn btn-icon"
+            type="button"
+            title="阈值与策略设置"
+            aria-label="阈值与策略设置"
+            aria-expanded="false"
+            aria-controls="settings-drawer"
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+              <path d="M2.5 4.2h11M2.5 8h11M2.5 11.8h11"/>
+              <circle cx="5.5" cy="4.2" r="1.4" fill="var(--surface-bg)"/>
+              <circle cx="10.5" cy="8" r="1.4" fill="var(--surface-bg)"/>
+              <circle cx="6.8" cy="11.8" r="1.4" fill="var(--surface-bg)"/>
+            </svg>
+          </button>
+          <button
+            id="refresh-btn"
+            class="btn btn-icon"
+            type="button"
+            title="刷新会话"
+            aria-label="刷新会话"
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/>
+              <path d="M13.5 2.5v3h-3"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <form id="settings-drawer" class="settings-drawer" autocomplete="off" hidden>
+        <div class="settings-grid">
+          <label class="field">
+            <span class="field-label">软阈值 (K)</span>
+            <input id="cfg-soft" class="input" type="number" min="1" max="5000" step="10" required />
+          </label>
+          <label class="field">
+            <span class="field-label">硬阈值 (K)</span>
+            <input id="cfg-hard" class="input" type="number" min="1" max="5000" step="10" required />
+          </label>
+          <label class="field">
+            <span class="field-label">Cache TTL (秒)</span>
+            <input id="cfg-ttl" class="input" type="number" min="30" max="7200" step="30" required />
+          </label>
+          <label class="field">
+            <span class="field-label">提前预警 (秒)</span>
+            <input id="cfg-warn-ahead" class="input" type="number" min="5" max="3600" step="5" required />
+          </label>
+          <label class="field">
+            <span class="field-label">最小缓存 (K)</span>
+            <input id="cfg-min-cache" class="input" type="number" min="0" max="5000" step="10" required />
+          </label>
+          <label class="field">
+            <span class="field-label">熔断倍率</span>
+            <input id="cfg-backoff" class="input" type="number" min="1.05" max="2.5" step="0.05" required />
+          </label>
+          <label class="field">
+            <span class="field-label">压缩兜底 (秒)</span>
+            <input id="cfg-compact-timeout" class="input" type="number" min="15" max="600" step="5" required />
+          </label>
+          <label class="field">
+            <span class="field-label">Hook 等待 (ms)</span>
+            <input id="cfg-hook-wait" class="input" type="number" min="1000" max="23000" step="1000" required />
+          </label>
+        </div>
+
+        <div class="settings-divider"></div>
+
+        <div class="settings-row">
+          <span class="field-label">触发方式</span>
+          <div id="inject-mode-seg" class="segmented" role="radiogroup" aria-label="触发方式">
+            <button class="seg-btn active" type="button" role="radio" aria-checked="true" data-mode="userMessage">自动注入</button>
+            <button class="seg-btn" type="button" role="radio" aria-checked="false" data-mode="notify">仅提醒</button>
+          </div>
+        </div>
+
+        <label class="toggle-row">
+          <span>桌面通知</span>
+          <input id="cfg-notify" type="checkbox" class="switch-input" />
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+
+        <div class="settings-footer">
+          <button id="save-settings-btn" class="btn btn-primary btn-sm" type="submit">保存并生效</button>
+        </div>
+      </form>
+
+      <div id="banner" class="banner" role="status" aria-live="polite" hidden></div>
+    </header>
+
+    <main class="content">
+      <section id="sessions-view" class="view-pane">
+        <div id="session-list" class="session-list">
+          <div class="empty-state">正在连接 Sidecar…</div>
+        </div>
+      </section>
+
+      <section id="history-view" class="view-pane" hidden>
+        <div class="history-header">
+          <span id="history-summary" class="history-summary">0 条记录</span>
+          <button id="clear-history-btn" class="btn-ghost-xs" type="button" hidden>清空</button>
+        </div>
+        <div id="history-list" class="history-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,33 @@
+{
+  "agyfold-gate": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node scripts/gate.mjs session-start",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node scripts/gate.mjs pre",
+        "timeout": 25
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node scripts/gate.mjs post",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node scripts/gate.mjs stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

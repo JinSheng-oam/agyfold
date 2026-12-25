@@ -1,0 +1,19 @@
+{
+  "name": "agyfold",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight context scheduling and prompt cache guard plugin for Google Antigravity.",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "dev": "node sidecars/panel/main.mjs --standalone",
+    "validate": "agy plugin validate ."
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JinSheng-oam/agyfold.git"
+  }
+}

@@ -1,0 +1,539 @@
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadConfig, loadHistory, saveConfig, saveHistory } from './lib/config.mjs';
+import { sendDesktopNotification } from './lib/notifier.mjs';
+import { SessionQueueManager } from './lib/queue-manager.mjs';
+import { SessionTranscriptWatcher } from './lib/watcher.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const WEB_DIR = join(HERE, 'web');
+const MAX_BODY_BYTES = 128 * 1024;
+
+const NO_STORE_HEADERS = {
+  'Cache-Control': 'no-store, no-cache, must-revalidate',
+  'X-Content-Type-Options': 'nosniff',
+};
+
+function readWebAsset(filename) {
+  return readFileSync(join(WEB_DIR, filename), 'utf8');
+}
+
+export function isLoopbackHost(hostHeader) {
+  const raw = String(hostHeader || '').trim().toLowerCase();
+  if (!raw) return true;
+  return (
+    raw === 'localhost' ||
+    raw.startsWith('localhost:') ||
+    raw === '127.0.0.1' ||
+    raw.startsWith('127.0.0.1:') ||
+    raw === '[::1]' ||
+    raw.startsWith('[::1]:')
+  );
+}
+
+export function isAllowedRequest(req) {
+  if (!req?.headers) return true;
+  if (!isLoopbackHost(req.headers.host)) return false;
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (secFetchSite === 'cross-site') return false;
+  const origin = String(req.headers.origin || '').trim().toLowerCase();
+  if (origin) {
+    if (/^vscode-webview:\/\/[a-z0-9._-]+$/.test(origin)) return true;
+    try {
+      const parsed = new URL(origin);
+      if (
+        parsed.hostname !== '127.0.0.1' &&
+        parsed.hostname !== 'localhost' &&
+        parsed.hostname !== '::1'
+      ) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function jsonPayload(data, status = 200) {
+  return {
+    status,
+    contentType: 'application/json; charset=utf-8',
+    headers: NO_STORE_HEADERS,
+    body: JSON.stringify(data),
+  };
+}
+
+function renderIndexHtml({ standalone = false } = {}) {
+  const html = readWebAsset('index.html');
+  const css = readWebAsset('styles.css');
+  const js = readWebAsset('app.js').replace(/<\/script>/gi, '<\\/script>');
+  let out = html
+    .replace('<link rel="stylesheet" href="/styles.css">', `<style>\n${css}\n</style>`)
+    .replace('<script src="/app.js"></script>', `<script>\n${js}\n</script>`);
+  if (standalone) {
+    out = out.replace('<script src="/preload.js"></script>', '');
+  }
+  return out;
+}
+
+export function createAgyFoldRuntime({
+  configDir,
+  configPath,
+  geminiDir,
+  enableWatcher = true,
+  enableNotifications = true,
+  enableTicker = true,
+} = {}) {
+  const initialConfig = loadConfig(configPath);
+  const initialHistory = loadHistory(configDir);
+
+  const manager = new SessionQueueManager({
+    config: initialConfig,
+    initialHistory,
+    onHistoryChange: (entries) => {
+      try {
+        saveHistory(entries, configDir);
+      } catch {
+        // non-fatal disk write failure
+      }
+    },
+    onAlert: (alert) => {
+      if (!enableNotifications) return;
+      if (
+        alert.type === 'soft-threshold' ||
+        alert.type === 'hard-threshold' ||
+        alert.type === 'cache-warn' ||
+        alert.type === 'backoff' ||
+        alert.type === 'compact-ready'
+      ) {
+        sendDesktopNotification({
+          key: `${alert.conversationId}:${alert.type}`,
+          title: `AgyFold · ${alert.title}`,
+          message: alert.message,
+          enabled: manager.getConfig().enableDesktopNotify,
+        });
+      }
+    },
+  });
+
+  const watcher = enableWatcher ? new SessionTranscriptWatcher({ manager, geminiDir }) : null;
+  /** @type {Set<import('node:http').ServerResponse>} */
+  const sseClients = new Set();
+  let tickTimer = null;
+
+  function broadcastEvent(eventName, data) {
+    if (sseClients.size === 0) return;
+    const frame = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(frame);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }
+
+  let broadcastPending = false;
+  manager.on('change', () => {
+    if (broadcastPending) return;
+    broadcastPending = true;
+    queueMicrotask(() => {
+      broadcastPending = false;
+      broadcastEvent('state', manager.getSnapshot());
+    });
+  });
+
+  manager.on('alert', (alert) => {
+    broadcastEvent('alert', alert);
+  });
+
+  function startBackground() {
+    watcher?.start();
+    if (enableTicker && !tickTimer) {
+      tickTimer = setInterval(() => {
+        manager.tick();
+        if (sseClients.size > 0) {
+          broadcastEvent('tick', manager.getSnapshot());
+        }
+      }, 1000);
+      tickTimer.unref?.();
+    }
+  }
+
+  function stopBackground() {
+    if (tickTimer) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    }
+    watcher?.stop();
+    for (const res of sseClients) {
+      try {
+        res.end();
+      } catch {
+        // ignore
+      }
+    }
+    sseClients.clear();
+  }
+
+  async function dispatchApi(pathname, method, body, req) {
+    if (!isAllowedRequest(req)) {
+      return jsonPayload({ ok: false, error: '拒绝非本地来源请求。' }, 403);
+    }
+
+    try {
+      if (pathname === '/api/health' && method === 'GET') {
+        return jsonPayload({
+          ok: true,
+          service: 'agyfold',
+          port: manager.getConfig().port,
+          sessions: manager.sessions.size,
+        });
+      }
+
+      if (pathname === '/api/state' && method === 'GET') {
+        return jsonPayload(manager.getSnapshot());
+      }
+
+      if (pathname === '/api/refresh' && method === 'POST') {
+        watcher?.refreshNow();
+        return jsonPayload(manager.getSnapshot());
+      }
+
+      if (pathname === '/api/config' && method === 'GET') {
+        return jsonPayload({ ok: true, config: manager.getConfig() });
+      }
+
+      if (pathname === '/api/config' && method === 'POST') {
+        const nextConfig = saveConfig(body || {}, manager.getConfig(), configPath);
+        manager.updateConfig(nextConfig);
+        return jsonPayload({ ok: true, config: manager.getConfig() });
+      }
+
+      if (pathname === '/api/queue' && method === 'POST') {
+        const targetId = manager.resolveConversationId(body?.conversationId);
+        if (!targetId) {
+          return jsonPayload({ ok: false, error: '未找到活跃会话。' }, 400);
+        }
+        const res = manager.enqueue(targetId, {
+          source: body?.source || 'manual',
+          focus: body?.focus || '',
+        });
+        if (!res.ok) return jsonPayload(res, 400);
+        return jsonPayload({ ...res, snapshot: manager.getSnapshot() });
+      }
+
+      if (pathname === '/api/queue/cancel' && method === 'POST') {
+        const targetId = manager.resolveConversationId(body?.conversationId);
+        const res = manager.cancelTask(targetId, body?.taskId);
+        return jsonPayload({ ...res, snapshot: manager.getSnapshot() }, res.ok ? 200 : 404);
+      }
+
+      if (pathname === '/api/session/reset' && method === 'POST') {
+        const targetId = manager.resolveConversationId(body?.conversationId);
+        const res = manager.resetSession(targetId);
+        return jsonPayload({ ...res, snapshot: manager.getSnapshot() }, res.ok ? 200 : 404);
+      }
+
+      if (pathname === '/api/history/clear' && method === 'POST') {
+        manager.clearHistory();
+        return jsonPayload({ ok: true, history: [] });
+      }
+
+      // --- Hook endpoints (strict protojson-compatible payloads) ---
+      if (pathname === '/api/hook/session-start' && method === 'POST') {
+        if (body?.conversationId) {
+          manager.handlePreInvocation({ ...body, invocationNum: -1 });
+          manager.handleStop(body);
+        }
+        return jsonPayload({});
+      }
+
+      if (pathname === '/api/hook/pre' && method === 'POST') {
+        const decision = manager.handlePreInvocation(body || {});
+        if (decision.action === 'wait') {
+          const waited = await manager.waitForCompactingDone(
+            body?.conversationId,
+            decision.waitTimeoutMs
+          );
+          // Re-check after compacting finishes
+          return jsonPayload({
+            ok: true,
+            action: 'proceed',
+            waited: true,
+            timedOut: waited.timedOut,
+            hookResponse: {},
+          });
+        }
+        if (decision.action === 'inject' && decision.command) {
+          return jsonPayload({
+            ok: true,
+            action: 'inject',
+            command: decision.command,
+            hookResponse: {
+              injectSteps: [{ userMessage: decision.command }],
+            },
+          });
+        }
+        return jsonPayload({ ok: true, action: 'proceed', hookResponse: {} });
+      }
+
+      if (pathname === '/api/hook/post' && method === 'POST') {
+        const decision = manager.handlePostInvocation(body || {});
+        if (decision.action === 'inject' && decision.command) {
+          return jsonPayload({
+            ok: true,
+            action: 'inject',
+            command: decision.command,
+            hookResponse: {
+              injectSteps: [{ userMessage: decision.command }],
+            },
+          });
+        }
+        return jsonPayload({ ok: true, action: 'proceed', hookResponse: {} });
+      }
+
+      if (pathname === '/api/hook/stop' && method === 'POST') {
+        const decision = manager.handleStop(body || {});
+        return jsonPayload({ ok: true, action: decision.action, hookResponse: {} });
+      }
+
+      return jsonPayload({ ok: false, error: '未知接口。' }, 404);
+    } catch (err) {
+      return jsonPayload(
+        { ok: false, error: err?.message || '服务内部错误。' },
+        500
+      );
+    }
+  }
+
+  function handleSse(req, res) {
+    if (!isAllowedRequest(req)) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: '拒绝非本地来源请求。' }));
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.write(`event: state\ndata: ${JSON.stringify(manager.getSnapshot())}\n\n`);
+    sseClients.add(res);
+
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(keepAlive);
+        sseClients.delete(res);
+      }
+    }, 15_000);
+    keepAlive.unref?.();
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      sseClients.delete(res);
+    });
+  }
+
+  function createHttpServer() {
+    return createServer(async (req, res) => {
+      const host = req.headers.host || `127.0.0.1:${manager.getConfig().port}`;
+      const url = new URL(req.url || '/', `http://${host}`);
+      const pathname = url.pathname;
+
+      if (pathname === '/api/events' && req.method === 'GET') {
+        handleSse(req, res);
+        return;
+      }
+
+      if (pathname === '/' || pathname === '/index.html') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...NO_STORE_HEADERS });
+        res.end(renderIndexHtml({ standalone: true }));
+        return;
+      }
+      if (pathname === '/styles.css') {
+        res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8', ...NO_STORE_HEADERS });
+        res.end(readWebAsset('styles.css'));
+        return;
+      }
+      if (pathname === '/app.js') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', ...NO_STORE_HEADERS });
+        res.end(readWebAsset('app.js'));
+        return;
+      }
+
+      if (pathname.startsWith('/api/')) {
+        let body = {};
+        if (req.method === 'POST') {
+          const chunks = [];
+          let totalBytes = 0;
+          let tooLarge = false;
+          for await (const chunk of req) {
+            totalBytes += chunk.length;
+            if (totalBytes > MAX_BODY_BYTES) {
+              tooLarge = true;
+              break;
+            }
+            chunks.push(chunk);
+          }
+          if (tooLarge) {
+            res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: '请求体过大。' }));
+            return;
+          }
+          const raw = Buffer.concat(chunks).toString('utf8');
+          if (raw.trim()) {
+            try {
+              body = JSON.parse(raw);
+            } catch {
+              res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: '无效的 JSON 请求体。' }));
+              return;
+            }
+          }
+        }
+        const out = await dispatchApi(pathname, req.method || 'GET', body, req);
+        res.writeHead(out.status, { 'Content-Type': out.contentType, ...out.headers });
+        res.end(out.body);
+        return;
+      }
+
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not found');
+    });
+  }
+
+  return {
+    manager,
+    watcher,
+    dispatchApi,
+    createHttpServer,
+    startBackground,
+    stopBackground,
+  };
+}
+
+const ROUTES = [
+  { path: '/api/health', method: 'GET' },
+  { path: '/api/state', method: 'GET' },
+  { path: '/api/refresh', method: 'POST' },
+  { path: '/api/config', method: 'GET' },
+  { path: '/api/config', method: 'POST' },
+  { path: '/api/queue', method: 'POST' },
+  { path: '/api/queue/cancel', method: 'POST' },
+  { path: '/api/session/reset', method: 'POST' },
+  { path: '/api/history/clear', method: 'POST' },
+];
+
+async function startLoopbackControlServer(runtime, preferredPort) {
+  const port = Number(process.env.PORT || preferredPort || 47890);
+  const server = runtime.createHttpServer();
+  await new Promise((resolveStart, rejectStart) => {
+    const onError = (err) => rejectStart(err);
+    server.once('error', onError);
+    server.listen(port, '127.0.0.1', () => {
+      server.off('error', onError);
+      resolveStart();
+    });
+  });
+  return { server, port };
+}
+
+async function startWithSidecarSdk() {
+  const runtime = createAgyFoldRuntime();
+  const { Response, SidecarApp } = await import('sidecar_sdk');
+  const app = new SidecarApp();
+
+  app.page('/', () => new Response(renderIndexHtml(), {
+    contentType: 'text/html; charset=utf-8',
+    headers: NO_STORE_HEADERS,
+  }));
+  app.page('/styles.css', () => new Response(readWebAsset('styles.css'), {
+    contentType: 'text/css; charset=utf-8',
+    headers: NO_STORE_HEADERS,
+  }));
+  app.page('/app.js', () => new Response(readWebAsset('app.js'), {
+    contentType: 'application/javascript; charset=utf-8',
+    headers: NO_STORE_HEADERS,
+  }));
+
+  for (const route of ROUTES) {
+    app.api(
+      route.path,
+      async (data, req) => {
+        const out = await runtime.dispatchApi(route.path, route.method, data, req);
+        return new Response(out.body, {
+          status: out.status,
+          contentType: out.contentType,
+          headers: out.headers,
+        });
+      },
+      route.method
+    );
+  }
+
+  runtime.startBackground();
+  try {
+    const { port } = await startLoopbackControlServer(runtime, runtime.manager.getConfig().port);
+    console.error(`[agyfold] Control API & SSE listening on http://127.0.0.1:${port}`);
+  } catch (err) {
+    console.error(`[agyfold] Control port unavailable (${err?.code || err?.message}); sidebar still active.`);
+  }
+
+  const cleanup = () => runtime.stopBackground();
+  process.once('SIGINT', cleanup);
+  process.once('SIGTERM', cleanup);
+
+  app.run();
+}
+
+async function startStandalone() {
+  const runtime = createAgyFoldRuntime();
+  runtime.startBackground();
+  const { server, port } = await startLoopbackControlServer(
+    runtime,
+    runtime.manager.getConfig().port
+  );
+  console.log(`AgyFold running at http://127.0.0.1:${port}`);
+
+  const shutdown = () => {
+    runtime.stopBackground();
+    server.close(() => process.exit(0));
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+}
+
+const isMainModule = (() => {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  return resolve(entry) === resolve(fileURLToPath(import.meta.url));
+})();
+
+if (isMainModule) {
+  if (process.argv.includes('--standalone')) {
+    startStandalone().catch((err) => {
+      console.error('[agyfold] 启动失败:', err);
+      process.exit(1);
+    });
+  } else {
+    startWithSidecarSdk().catch((err) => {
+      if (err?.code === 'ERR_MODULE_NOT_FOUND' && String(err.message).includes('sidecar_sdk')) {
+        console.error('[agyfold] 未检测到 sidecar_sdk，切换为本地模式 (--standalone)');
+        startStandalone().catch((standaloneErr) => {
+          console.error('[agyfold] 启动失败:', standaloneErr);
+          process.exit(1);
+        });
+      } else {
+        console.error('[agyfold] 启动失败:', err);
+        process.exit(1);
+      }
+    });
+  }
+}

@@ -1,0 +1,916 @@
+import { EventEmitter } from 'node:events';
+import { DEFAULT_CONFIG, normalizeConfig } from './config.mjs';
+
+export const SessionState = Object.freeze({
+  IDLE: 'IDLE',
+  BUSY: 'BUSY',
+  COMPACTING: 'COMPACTING',
+});
+
+const SOFT_RESET_RATIO = 0.9;
+const HARD_BACKOFF_RESET_RATIO = 0.95;
+const MAX_ALERTS = 30;
+const MAX_HISTORY_IN_MEMORY = 200;
+
+export function buildCompactCommand(focus = '') {
+  const cleaned = String(focus || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+  return cleaned ? `/compact ${cleaned}` : '/compact';
+}
+
+export class SessionQueueManager extends EventEmitter {
+  /**
+   * @param {object} [options]
+   * @param {object} [options.config]
+   * @param {Array} [options.initialHistory]
+   * @param {() => number} [options.now]
+   * @param {(entry: object[]) => void} [options.onHistoryChange]
+   * @param {(alert: object) => void} [options.onAlert]
+   */
+  constructor({
+    config = DEFAULT_CONFIG,
+    initialHistory = [],
+    now = () => Date.now(),
+    onHistoryChange = () => {},
+    onAlert = () => {},
+  } = {}) {
+    super();
+    this.config = normalizeConfig(config, DEFAULT_CONFIG);
+    this.now = now;
+    this.onHistoryChange = onHistoryChange;
+    this.onAlert = onAlert;
+    /** @type {Map<string, object>} */
+    this.sessions = new Map();
+    /** @type {Array<object>} */
+    this.history = Array.isArray(initialHistory)
+      ? initialHistory.slice(0, MAX_HISTORY_IN_MEMORY)
+      : [];
+    /** @type {Array<object>} */
+    this.alerts = [];
+    /** @type {Map<string, Set<() => void>>} */
+    this.compactingWaiters = new Map();
+    this._seq = 1;
+  }
+
+  getConfig() {
+    return { ...this.config };
+  }
+
+  updateConfig(partial) {
+    this.config = normalizeConfig(partial, this.config);
+    for (const session of this.sessions.values()) {
+      if (session.backoffLevel === 0) {
+        session.effectiveHardThreshold = this.config.hardThreshold;
+      } else {
+        session.effectiveHardThreshold = Math.round(
+          this.config.hardThreshold * Math.pow(this.config.backoffRatio, session.backoffLevel)
+        );
+      }
+      this._evaluateThresholds(session);
+      this._evaluateCacheWarning(session);
+    }
+    this.emit('change', this.getSnapshot());
+    return this.getConfig();
+  }
+
+  _getOrCreateSession(conversationId, meta = {}) {
+    const id = String(conversationId || '').trim();
+    if (!id) return null;
+    let session = this.sessions.get(id);
+    if (!session) {
+      const ts = this.now();
+      session = {
+        conversationId: id,
+        product: meta.product || 'desktop',
+        title: meta.title || '',
+        model: meta.model || '',
+        transcriptPath: meta.transcriptPath || '',
+        state: SessionState.IDLE,
+        queue: [],
+        // Token & cache stats
+        totalInputTokens: 0,
+        uncachedInputTokens: 0,
+        cachedTokens: 0,
+        outputTokens: 0,
+        lastStepIndex: -1,
+        lastCheckpointStep: -1,
+        lastPlannerHasToolCalls: null,
+        // Timestamps
+        lastActivityAt: ts,
+        lastRequestAt: 0,
+        updatedAt: ts,
+        // Threshold & anti-loop state
+        softWarned: false,
+        hardAutoQueuedForRun: false,
+        backoffLevel: 0,
+        backoffActive: false,
+        effectiveHardThreshold: this.config.hardThreshold,
+        // Cache warning state
+        cacheWarned: false,
+        cacheAlertActive: false,
+        // Compaction tracking
+        activeCompaction: null,
+        awaitingPostCompactCheck: false,
+        lastCompactionAt: 0,
+        lastCompactionFocus: '',
+        lastCompactCommand: '/compact',
+      };
+      this.sessions.set(id, session);
+    } else {
+      if (meta.product && !session.product) session.product = meta.product;
+      if (meta.product && meta.product !== 'desktop') session.product = meta.product;
+      if (meta.title) session.title = meta.title;
+      if (meta.model) session.model = meta.model;
+      if (meta.transcriptPath) session.transcriptPath = meta.transcriptPath;
+    }
+    return session;
+  }
+
+  _pushAlert(session, type, message, extra = {}) {
+    const alert = {
+      id: `a-${this._seq++}-${this.now()}`,
+      type,
+      conversationId: session.conversationId,
+      title: session.title || session.conversationId.slice(0, 8),
+      message,
+      timestamp: this.now(),
+      ...extra,
+    };
+    this.alerts.unshift(alert);
+    if (this.alerts.length > MAX_ALERTS) {
+      this.alerts.length = MAX_ALERTS;
+    }
+    this.onAlert(alert);
+    this.emit('alert', alert);
+    return alert;
+  }
+
+  _recordHistory(entry) {
+    const before = Math.max(0, Math.round(Number(entry.beforeTokens) || 0));
+    const after =
+      entry.afterTokens === null || entry.afterTokens === undefined
+        ? null
+        : Math.max(0, Math.round(Number(entry.afterTokens) || 0));
+    const savedTokens = after !== null && before > 0 ? Math.max(0, before - after) : null;
+    const savedRatio =
+      savedTokens !== null && before > 0 ? Math.round((savedTokens / before) * 1000) / 10 : null;
+
+    const record = {
+      id: `h-${this._seq++}-${this.now()}`,
+      conversationId: entry.conversationId,
+      title: entry.title || '',
+      source: entry.source || 'manual',
+      status: entry.status || 'completed',
+      focus: String(entry.focus || '').slice(0, 300),
+      startedAt: entry.startedAt || this.now(),
+      finishedAt: entry.finishedAt || this.now(),
+      beforeTokens: before,
+      afterTokens: after,
+      savedTokens,
+      savedRatio,
+      backoffLevel: entry.backoffLevel || 0,
+    };
+    this.history.unshift(record);
+    if (this.history.length > MAX_HISTORY_IN_MEMORY) {
+      this.history.length = MAX_HISTORY_IN_MEMORY;
+    }
+    this.onHistoryChange(this.history);
+    return record;
+  }
+
+  clearHistory() {
+    this.history = [];
+    this.onHistoryChange(this.history);
+    this.emit('change', this.getSnapshot());
+    return [];
+  }
+
+  _resolveCompactingWaiters(conversationId) {
+    const waiters = this.compactingWaiters.get(conversationId);
+    if (!waiters || waiters.size === 0) return;
+    this.compactingWaiters.delete(conversationId);
+    for (const done of waiters) {
+      try {
+        done();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  waitForCompactingDone(conversationId, timeoutMs = this.config.hookWaitTimeoutMs) {
+    const session = this.sessions.get(conversationId);
+    if (!session || session.state !== SessionState.COMPACTING) {
+      return Promise.resolve({ released: true, timedOut: false, state: session?.state || SessionState.IDLE });
+    }
+    const clampedMs = Math.max(100, Math.min(23_000, Number(timeoutMs) || this.config.hookWaitTimeoutMs));
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (timedOut) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const set = this.compactingWaiters.get(conversationId);
+        if (set) {
+          set.delete(onDone);
+          if (set.size === 0) this.compactingWaiters.delete(conversationId);
+        }
+        const cur = this.sessions.get(conversationId);
+        resolve({
+          released: !timedOut,
+          timedOut,
+          state: cur?.state || SessionState.IDLE,
+        });
+      };
+      const onDone = () => finish(false);
+      let set = this.compactingWaiters.get(conversationId);
+      if (!set) {
+        set = new Set();
+        this.compactingWaiters.set(conversationId, set);
+      }
+      set.add(onDone);
+      const timer = setTimeout(() => finish(true), clampedMs);
+      timer.unref?.();
+    });
+  }
+
+  _evaluateThresholds(session) {
+    const tokens = session.totalInputTokens;
+    const soft = this.config.softThreshold;
+    const baseHard = this.config.hardThreshold;
+    const effectiveHard = session.effectiveHardThreshold || baseHard;
+
+    // Reset hysteresis flags when tokens fall back below baseline
+    if (tokens < Math.round(soft * SOFT_RESET_RATIO)) {
+      session.softWarned = false;
+    }
+    if (tokens < Math.round(baseHard * HARD_BACKOFF_RESET_RATIO)) {
+      if (session.backoffLevel > 0 || session.backoffActive) {
+        session.backoffLevel = 0;
+        session.backoffActive = false;
+        session.effectiveHardThreshold = baseHard;
+      }
+      session.hardAutoQueuedForRun = false;
+    } else if (tokens < effectiveHard) {
+      session.hardAutoQueuedForRun = false;
+    }
+
+    // Hard threshold auto-enqueue
+    if (tokens >= effectiveHard) {
+      if (
+        !session.hardAutoQueuedForRun &&
+        session.state !== SessionState.COMPACTING &&
+        !session.queue.some((item) => item.source === 'auto')
+      ) {
+        session.hardAutoQueuedForRun = true;
+        this.enqueue(session.conversationId, {
+          source: 'auto',
+          focus: '',
+          silent: true,
+        });
+        this._pushAlert(
+          session,
+          'hard-threshold',
+          `上下文达 ${Math.round(tokens / 1000)}K（硬阈值 ${Math.round(effectiveHard / 1000)}K），已自动排队压缩`
+        );
+      }
+      return;
+    }
+
+    // Soft threshold warning (once per crossing)
+    if (tokens >= soft && !session.softWarned) {
+      session.softWarned = true;
+      this._pushAlert(
+        session,
+        'soft-threshold',
+        `上下文达 ${Math.round(tokens / 1000)}K（软阈值 ${Math.round(soft / 1000)}K），建议排队压缩`
+      );
+    }
+  }
+
+  _computeCacheStatus(session, ts = this.now()) {
+    if (session.cachedTokens <= 0 || session.lastRequestAt <= 0) {
+      return {
+        remainingSec: 0,
+        status: 'none',
+        inWarnWindow: false,
+      };
+    }
+    const elapsedSec = Math.max(0, (ts - session.lastRequestAt) / 1000);
+    const remainingSec = Math.max(0, Math.ceil(this.config.cacheTtlSec - elapsedSec));
+    const meetsSize = session.cachedTokens >= this.config.minCachedTokens;
+    const inWarnWindow =
+      session.state === SessionState.IDLE &&
+      meetsSize &&
+      remainingSec > 0 &&
+      remainingSec <= this.config.cacheWarnAheadSec;
+    const status = remainingSec <= 0 ? 'expired' : inWarnWindow ? 'warning' : 'warm';
+    return { remainingSec, status, inWarnWindow };
+  }
+
+  _evaluateCacheWarning(session, ts = this.now()) {
+    const cache = this._computeCacheStatus(session, ts);
+    session.cacheAlertActive = cache.inWarnWindow;
+    if (cache.inWarnWindow && !session.cacheWarned) {
+      session.cacheWarned = true;
+      this._pushAlert(
+        session,
+        'cache-warn',
+        `缓存 ${Math.round(session.cachedTokens / 1000)}K 将在 ${cache.remainingSec}s 后过期，可趁热立即压缩`,
+        { remainingSec: cache.remainingSec, cachedTokens: session.cachedTokens }
+      );
+      return true;
+    }
+    if (!cache.inWarnWindow && cache.remainingSec > this.config.cacheWarnAheadSec) {
+      session.cacheWarned = false;
+    }
+    return false;
+  }
+
+  _completeCompaction(session, { postTokens = null, status = 'completed' } = {}) {
+    const active = session.activeCompaction;
+    const ts = this.now();
+    session.state = SessionState.IDLE;
+    session.activeCompaction = null;
+    session.lastCompactionAt = ts;
+    session.lastActivityAt = ts;
+    session.updatedAt = ts;
+
+    if (postTokens !== null && postTokens !== undefined) {
+      session.totalInputTokens = Math.max(0, Math.round(postTokens));
+    }
+
+    const beforeTokens = active ? active.beforeTokens : session.totalInputTokens;
+    const measuredAfter =
+      postTokens !== null && postTokens !== undefined
+        ? Math.max(0, Math.round(postTokens))
+        : null;
+
+    if (status === 'timeout') {
+      this._recordHistory({
+        conversationId: session.conversationId,
+        title: session.title,
+        source: active?.source || 'manual',
+        status: 'timeout',
+        focus: active?.focus || '',
+        startedAt: active?.startedAt || ts,
+        finishedAt: ts,
+        beforeTokens,
+        afterTokens: measuredAfter,
+        backoffLevel: session.backoffLevel,
+      });
+      this._pushAlert(session, 'compacting-timeout', '压缩等待超时，已自动解锁会话状态');
+      this._resolveCompactingWaiters(session.conversationId);
+      return;
+    }
+
+    // If we already know the post-compaction token level, run anti-loop check immediately.
+    // Otherwise defer final backoff check to the next transcript usage update.
+    if (measuredAfter !== null && measuredAfter > 0) {
+      session.awaitingPostCompactCheck = false;
+      this._finalizePostCompactCheck(session, active, measuredAfter, ts);
+    } else {
+      session.awaitingPostCompactCheck = {
+        startedAt: active?.startedAt || ts,
+        finishedAt: ts,
+        source: active?.source || 'manual',
+        focus: active?.focus || '',
+        beforeTokens,
+      };
+    }
+
+    this._resolveCompactingWaiters(session.conversationId);
+  }
+
+  _finalizePostCompactCheck(session, meta, afterTokens, ts = this.now()) {
+    const beforeTokens = meta?.beforeTokens ?? session.totalInputTokens;
+    const effectiveHard = session.effectiveHardThreshold || this.config.hardThreshold;
+
+    if (afterTokens >= effectiveHard) {
+      session.backoffLevel += 1;
+      session.backoffActive = true;
+      session.effectiveHardThreshold = Math.round(effectiveHard * this.config.backoffRatio);
+      session.hardAutoQueuedForRun = true;
+      this._recordHistory({
+        conversationId: session.conversationId,
+        title: session.title,
+        source: meta?.source || 'auto',
+        status: 'backoff',
+        focus: meta?.focus || '',
+        startedAt: meta?.startedAt || ts,
+        finishedAt: ts,
+        beforeTokens,
+        afterTokens,
+        backoffLevel: session.backoffLevel,
+      });
+      this._pushAlert(
+        session,
+        'backoff',
+        `压缩后仍达 ${Math.round(afterTokens / 1000)}K，硬阈值已临时上浮至 ${Math.round(session.effectiveHardThreshold / 1000)}K（熔断 #${session.backoffLevel}）`
+      );
+      return;
+    }
+
+    // Success drop below threshold -> clear backoff if below baseline reset ratio
+    if (afterTokens < Math.round(this.config.hardThreshold * HARD_BACKOFF_RESET_RATIO)) {
+      session.backoffLevel = 0;
+      session.backoffActive = false;
+      session.effectiveHardThreshold = this.config.hardThreshold;
+      session.hardAutoQueuedForRun = false;
+    }
+    if (afterTokens < Math.round(this.config.softThreshold * SOFT_RESET_RATIO)) {
+      session.softWarned = false;
+    }
+
+    this._recordHistory({
+      conversationId: session.conversationId,
+      title: session.title,
+      source: meta?.source || 'manual',
+      status: 'completed',
+      focus: meta?.focus || '',
+      startedAt: meta?.startedAt || ts,
+      finishedAt: ts,
+      beforeTokens,
+      afterTokens,
+      backoffLevel: session.backoffLevel,
+    });
+  }
+
+  _dequeueAndStartCompaction(session) {
+    const task = session.queue.shift();
+    if (!task) return null;
+    const ts = this.now();
+    const command = buildCompactCommand(task.focus);
+    session.state = SessionState.COMPACTING;
+    session.lastActivityAt = ts;
+    session.updatedAt = ts;
+    session.lastCompactionFocus = task.focus;
+    session.lastCompactCommand = command;
+    session.activeCompaction = {
+      id: task.id,
+      source: task.source,
+      focus: task.focus,
+      command,
+      startedAt: ts,
+      beforeTokens: session.totalInputTokens,
+      startCheckpointStep: session.lastCheckpointStep,
+    };
+    if (task.source === 'auto') {
+      session.hardAutoQueuedForRun = true;
+    }
+    return { task, command };
+  }
+
+  /**
+   * Enqueues a compaction task in the conversation's FIFO queue.
+   * When `immediateIfIdle` is true and session is IDLE, marks ready for immediate dispatch
+   * (returning `compactCommand` so callers/UI can inject or copy it).
+   */
+  enqueue(conversationId, { source = 'manual', focus = '', silent = false } = {}) {
+    const session = this._getOrCreateSession(conversationId);
+    if (!session) return { ok: false, error: 'Missing conversationId' };
+    const cleanFocus = String(focus || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+    const task = {
+      id: `q-${this._seq++}`,
+      source: ['manual', 'auto', 'cache', 'skill'].includes(source) ? source : 'manual',
+      focus: cleanFocus,
+      command: buildCompactCommand(cleanFocus),
+      enqueuedAt: this.now(),
+    };
+    session.queue.push(task);
+    session.lastCompactCommand = task.command;
+    session.updatedAt = this.now();
+
+    if (!silent) {
+      this.emit('change', this.getSnapshot());
+    }
+    return {
+      ok: true,
+      task,
+      immediate: session.state === SessionState.IDLE,
+      state: session.state,
+      queueLength: session.queue.length,
+    };
+  }
+
+  cancelTask(conversationId, taskId) {
+    const session = this.sessions.get(conversationId);
+    if (!session) return { ok: false, error: 'Session not found' };
+    const idx = taskId ? session.queue.findIndex((item) => item.id === taskId) : session.queue.length - 1;
+    if (idx < 0) return { ok: false, error: 'Task not found' };
+    const [removed] = session.queue.splice(idx, 1);
+    if (removed?.source === 'auto') {
+      session.hardAutoQueuedForRun = false;
+    }
+    session.updatedAt = this.now();
+    this.emit('change', this.getSnapshot());
+    return { ok: true, removed, queueLength: session.queue.length };
+  }
+
+  resetSession(conversationId) {
+    const session = this.sessions.get(conversationId);
+    if (!session) return { ok: false, error: 'Session not found' };
+    const ts = this.now();
+    const wasCompacting = session.state === SessionState.COMPACTING;
+    const beforeTokens = session.activeCompaction?.beforeTokens ?? session.totalInputTokens;
+    session.state = SessionState.IDLE;
+    session.activeCompaction = null;
+    session.awaitingPostCompactCheck = false;
+    session.backoffLevel = 0;
+    session.backoffActive = false;
+    session.effectiveHardThreshold = this.config.hardThreshold;
+    session.hardAutoQueuedForRun = false;
+    session.softWarned = false;
+    session.cacheWarned = false;
+    session.updatedAt = ts;
+    session.lastActivityAt = ts;
+    if (wasCompacting) {
+      this._recordHistory({
+        conversationId: session.conversationId,
+        title: session.title,
+        source: 'manual',
+        status: 'reset',
+        focus: '',
+        startedAt: ts,
+        finishedAt: ts,
+        beforeTokens,
+        afterTokens: session.totalInputTokens,
+        backoffLevel: 0,
+      });
+    }
+    this._resolveCompactingWaiters(conversationId);
+    this.emit('change', this.getSnapshot());
+    return { ok: true, state: session.state };
+  }
+
+  /**
+   * Handles Antigravity `PreInvocation` hook callback.
+   * Returns `{ action: 'proceed'|'inject', command?, waitTimedOut?, state }`.
+   */
+  handlePreInvocation(payload = {}) {
+    const conversationId = String(payload.conversationId || '').trim();
+    if (!conversationId) return { action: 'proceed', state: SessionState.IDLE };
+
+    const session = this._getOrCreateSession(conversationId, {
+      model: payload.modelName || '',
+      transcriptPath: payload.transcriptPath || '',
+      product: this._inferProduct(payload.transcriptPath),
+    });
+    const ts = this.now();
+    const invNum = Number(payload.invocationNum);
+    const isTurnStart = !Number.isFinite(invNum) || invNum === 0;
+
+    session.lastActivityAt = ts;
+    session.updatedAt = ts;
+    session.cacheWarned = false;
+    session.cacheAlertActive = false;
+
+    if (session.state === SessionState.COMPACTING) {
+      return { action: 'wait', state: SessionState.COMPACTING, waitTimeoutMs: this.config.hookWaitTimeoutMs };
+    }
+
+    // If a compaction task is already waiting and a new turn is starting from IDLE,
+    // dispatch it right away when autoInjectCompact + userMessage mode is enabled.
+    if (
+      isTurnStart &&
+      session.state === SessionState.IDLE &&
+      session.queue.length > 0 &&
+      this.config.autoInjectCompact &&
+      this.config.injectMode === 'userMessage'
+    ) {
+      const started = this._dequeueAndStartCompaction(session);
+      this.emit('change', this.getSnapshot());
+      if (started) {
+        return {
+          action: 'inject',
+          command: started.command,
+          task: started.task,
+          state: session.state,
+        };
+      }
+    }
+
+    session.state = SessionState.BUSY;
+    this.emit('change', this.getSnapshot());
+    return { action: 'proceed', state: session.state };
+  }
+
+  /**
+   * Handles Antigravity `PostInvocation` hook callback.
+   * Only dequeues when the turn is actually concluding (no pending tool calls) or forced.
+   */
+  handlePostInvocation(payload = {}) {
+    const conversationId = String(payload.conversationId || '').trim();
+    if (!conversationId) return { action: 'proceed', state: SessionState.IDLE };
+
+    const session = this._getOrCreateSession(conversationId, {
+      model: payload.modelName || '',
+      transcriptPath: payload.transcriptPath || '',
+      product: this._inferProduct(payload.transcriptPath),
+    });
+    const ts = this.now();
+    session.lastActivityAt = ts;
+    session.lastRequestAt = ts;
+    session.updatedAt = ts;
+
+    if (session.state === SessionState.COMPACTING) {
+      this._completeCompaction(session, { postTokens: null, status: 'completed' });
+      this.emit('change', this.getSnapshot());
+      return { action: 'proceed', state: session.state };
+    }
+
+    // If the planner step explicitly had tool calls, keep BUSY until the turn ends.
+    if (session.lastPlannerHasToolCalls === true && !payload.turnEnding) {
+      this.emit('change', this.getSnapshot());
+      return { action: 'proceed', state: session.state };
+    }
+
+    if (session.queue.length > 0 && payload.turnEnding !== false) {
+      if (this.config.autoInjectCompact && this.config.injectMode === 'userMessage') {
+        const started = this._dequeueAndStartCompaction(session);
+        this.emit('change', this.getSnapshot());
+        if (started) {
+          return {
+            action: 'inject',
+            command: started.command,
+            task: started.task,
+            state: session.state,
+          };
+        }
+      } else {
+        const nextTask = session.queue[0];
+        this._pushAlert(
+          session,
+          'compact-ready',
+          `回合已结束，请执行：${nextTask.command}`,
+          { command: nextTask.command }
+        );
+      }
+    }
+
+    session.state = SessionState.IDLE;
+    this._evaluateCacheWarning(session, ts);
+    this.emit('change', this.getSnapshot());
+    return { action: 'proceed', state: session.state };
+  }
+
+  /**
+   * Handles Antigravity `Stop` hook callback.
+   */
+  handleStop(payload = {}) {
+    const conversationId = String(payload.conversationId || '').trim();
+    if (!conversationId) return { action: 'proceed', state: SessionState.IDLE };
+
+    const session = this._getOrCreateSession(conversationId, {
+      model: payload.modelName || '',
+      transcriptPath: payload.transcriptPath || '',
+      product: this._inferProduct(payload.transcriptPath),
+    });
+    const ts = this.now();
+    session.lastActivityAt = ts;
+    session.lastRequestAt = ts;
+    session.updatedAt = ts;
+
+    if (session.state === SessionState.COMPACTING) {
+      this._completeCompaction(session, { postTokens: null, status: 'completed' });
+      this.emit('change', this.getSnapshot());
+      return { action: 'proceed', state: session.state };
+    }
+
+    session.state = SessionState.IDLE;
+
+    // If a task is queued when Stop fires, notify loudly so the user/UI sees it immediately.
+    if (session.queue.length > 0) {
+      const nextTask = session.queue[0];
+      this._pushAlert(
+        session,
+        'compact-ready',
+        `回合结束，待执行压缩：${nextTask.command}`,
+        { command: nextTask.command }
+      );
+    }
+
+    this._evaluateCacheWarning(session, ts);
+    this.emit('change', this.getSnapshot());
+    return { action: 'proceed', state: session.state };
+  }
+
+  /**
+   * Applies parsed transcript updates from `SessionTranscriptWatcher`.
+   * Dual-channel: works cleanly even if Hooks aren't firing on a particular host build.
+   */
+  ingestTranscriptUpdate(conversationId, snapshot, meta = {}) {
+    if (!conversationId || !snapshot) return null;
+    const session = this._getOrCreateSession(conversationId, {
+      product: meta.product || 'desktop',
+      title: snapshot.title || meta.title || '',
+      transcriptPath: meta.transcriptPath || '',
+      model: snapshot.usage?.model || '',
+    });
+
+    const ts = this.now();
+    let changed = false;
+
+    if (snapshot.title && snapshot.title !== session.title) {
+      session.title = snapshot.title;
+      changed = true;
+    }
+    if (snapshot.lastPlannerHasToolCalls !== null && snapshot.lastPlannerHasToolCalls !== undefined) {
+      session.lastPlannerHasToolCalls = snapshot.lastPlannerHasToolCalls;
+    }
+
+    const cp = snapshot.checkpoint;
+    if (cp && cp.stepIndex > session.lastCheckpointStep) {
+      const prevCp = session.lastCheckpointStep;
+      session.lastCheckpointStep = cp.stepIndex;
+      // Ignore the initial historic checkpoint when loading an old session for the first time
+      if (prevCp >= 0 || session.state === SessionState.COMPACTING) {
+        if (session.state === SessionState.COMPACTING) {
+          this._completeCompaction(session, {
+            postTokens: snapshot.usage?.totalInputTokens ?? null,
+            status: 'completed',
+          });
+          changed = true;
+        }
+      }
+    }
+
+    const usage = snapshot.usage;
+    if (usage) {
+      const isNewStep = usage.stepIndex >= 0 && usage.stepIndex > session.lastStepIndex;
+      const isNewTokens =
+        usage.totalInputTokens !== session.totalInputTokens ||
+        usage.cachedTokens !== session.cachedTokens ||
+        usage.outputTokens !== session.outputTokens;
+      const reqTs = usage.timestampMs || snapshot.lastTimestampMs || 0;
+
+      if (usage.model && usage.model !== session.model) {
+        session.model = usage.model;
+        changed = true;
+      }
+
+      if (isNewStep || isNewTokens || (reqTs > 0 && reqTs !== session.lastRequestAt)) {
+        session.totalInputTokens = usage.totalInputTokens;
+        session.uncachedInputTokens = usage.uncachedInputTokens;
+        session.cachedTokens = usage.cachedTokens;
+        session.outputTokens = usage.outputTokens;
+        if (usage.stepIndex >= 0) {
+          session.lastStepIndex = Math.max(session.lastStepIndex, usage.stepIndex);
+        }
+        if (reqTs > session.lastRequestAt) {
+          session.lastRequestAt = reqTs;
+          session.cacheWarned = false;
+        }
+        session.updatedAt = ts;
+        changed = true;
+
+        // If awaiting post-compaction token confirmation, finalize anti-loop check now
+        if (session.awaitingPostCompactCheck) {
+          const pending = session.awaitingPostCompactCheck;
+          session.awaitingPostCompactCheck = false;
+          this._finalizePostCompactCheck(session, pending, usage.totalInputTokens, ts);
+        }
+
+        // Only evaluate automatic thresholds on fresh / active updates
+        if (!meta.isInitialSeed) {
+          this._evaluateThresholds(session);
+        }
+      }
+    } else if (snapshot.lastTimestampMs > session.lastRequestAt) {
+      session.lastRequestAt = snapshot.lastTimestampMs;
+      changed = true;
+    }
+
+    if (changed) {
+      this._evaluateCacheWarning(session, ts);
+      this.emit('change', this.getSnapshot());
+    }
+    return this._serializeSession(session, ts);
+  }
+
+  /**
+   * 1-second watchdog tick: updates cache TTL warnings & unlocks timed-out COMPACTING sessions.
+   */
+  tick() {
+    const ts = this.now();
+    let changed = false;
+
+    for (const session of this.sessions.values()) {
+      // Safety unlock for stuck COMPACTING sessions
+      if (session.state === SessionState.COMPACTING && session.activeCompaction) {
+        const elapsedMs = ts - session.activeCompaction.startedAt;
+        if (elapsedMs >= this.config.compactingTimeoutSec * 1000) {
+          this._completeCompaction(session, { postTokens: null, status: 'timeout' });
+          changed = true;
+        }
+      }
+
+      const prevAlert = session.cacheAlertActive;
+      const fired = this._evaluateCacheWarning(session, ts);
+      if (fired || prevAlert !== session.cacheAlertActive) {
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.emit('change', this.getSnapshot());
+    }
+    return changed;
+  }
+
+  _inferProduct(transcriptPath) {
+    const p = String(transcriptPath || '').toLowerCase();
+    if (p.includes('antigravity-cli')) return 'cli';
+    if (p.includes('antigravity-ide')) return 'ide';
+    return 'desktop';
+  }
+
+  _serializeSession(session, ts = this.now()) {
+    const cache = this._computeCacheStatus(session, ts);
+    const effectiveHard = session.effectiveHardThreshold || this.config.hardThreshold;
+    const pct =
+      effectiveHard > 0 ? Math.min(100, Math.round((session.totalInputTokens / effectiveHard) * 1000) / 10) : 0;
+    const softPct =
+      effectiveHard > 0 ? Math.min(100, Math.round((this.config.softThreshold / effectiveHard) * 1000) / 10) : 80;
+    const level =
+      session.totalInputTokens >= effectiveHard
+        ? 'hard'
+        : session.totalInputTokens >= this.config.softThreshold
+          ? 'soft'
+          : 'ok';
+
+    return {
+      conversationId: session.conversationId,
+      shortId: session.conversationId.slice(0, 8),
+      product: session.product,
+      title: session.title,
+      model: session.model,
+      state: session.state,
+      totalInputTokens: session.totalInputTokens,
+      uncachedInputTokens: session.uncachedInputTokens,
+      cachedTokens: session.cachedTokens,
+      outputTokens: session.outputTokens,
+      softThreshold: this.config.softThreshold,
+      hardThreshold: this.config.hardThreshold,
+      effectiveHardThreshold: effectiveHard,
+      usagePct: pct,
+      softTickPct: softPct,
+      thresholdLevel: level,
+      backoffLevel: session.backoffLevel,
+      backoffActive: session.backoffActive,
+      cacheRemainingSec: cache.remainingSec,
+      cacheStatus: cache.status,
+      cacheAlertActive: cache.inWarnWindow,
+      queue: session.queue.map((q) => ({ ...q })),
+      lastCompactCommand: session.queue[0]?.command || session.lastCompactCommand || '/compact',
+      lastRequestAt: session.lastRequestAt,
+      lastActivityAt: session.lastActivityAt,
+      compactingSince: session.activeCompaction?.startedAt || 0,
+      updatedAt: session.updatedAt,
+    };
+  }
+
+  getSnapshot() {
+    const ts = this.now();
+    const sessions = [...this.sessions.values()]
+      .map((s) => this._serializeSession(s, ts))
+      .sort((a, b) => {
+        // Priority: COMPACTING > cache alert > hard > soft > queued > most recent
+        const rank = (s) => {
+          if (s.state === SessionState.COMPACTING) return 5;
+          if (s.cacheAlertActive) return 4;
+          if (s.thresholdLevel === 'hard') return 3;
+          if (s.queue.length > 0) return 2;
+          if (s.thresholdLevel === 'soft') return 1;
+          return 0;
+        };
+        const dr = rank(b) - rank(a);
+        if (dr !== 0) return dr;
+        return (b.lastRequestAt || b.updatedAt) - (a.lastRequestAt || a.updatedAt);
+      });
+
+    return {
+      ok: true,
+      serverTime: ts,
+      config: this.getConfig(),
+      sessions,
+      history: this.history.slice(0, 100),
+      alerts: this.alerts.slice(0, 20),
+    };
+  }
+
+  /**
+   * Resolves a target session by explicit ID, prefix, or most recently active session.
+   */
+  resolveConversationId(rawId = '') {
+    const id = String(rawId || '').trim();
+    if (id) {
+      if (this.sessions.has(id)) return id;
+      for (const key of this.sessions.keys()) {
+        if (key.startsWith(id)) return key;
+      }
+      return id;
+    }
+    const snap = this.getSnapshot();
+    return snap.sessions[0]?.conversationId || '';
+  }
+}

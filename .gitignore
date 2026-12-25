@@ -1,0 +1,24 @@
+# Dependencies & runtime artifacts
+node_modules/
+dist/
+coverage/
+*.log
+*.tmp
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local secrets / overrides
+.env
+.env.*
+*.local.json
+config.local.*
+settings.local.*
+
+# Internal dev notes (keep README.md and LICENSE tracked)
+docs/internal/
+.scratch/
+PLAN.md
