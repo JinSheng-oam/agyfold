@@ -151,3 +151,34 @@ test('full enqueue -> post inject -> concurrent pre wait -> release flow works o
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('PreInvocation hook does not inject literal /compact when native dispatchMode is auto', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agyfold-native-'));
+  const runtime = createAgyFoldRuntime({
+    configDir: dir,
+    configPath: join(dir, 'config.json'),
+    enableWatcher: false,
+    enableNotifications: false,
+    enableTicker: false,
+  });
+  runtime.manager.updateConfig({ dispatchMode: 'auto', injectMode: 'userMessage' });
+  const server = runtime.createHttpServer();
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+
+  try {
+    const id = 'conv-native-http';
+    runtime.manager.enqueue(id, { source: 'manual', focus: 'keep stack' });
+    const pre = await runGate({
+      argEvent: 'pre',
+      port,
+      payload: { conversationId: id, hookEventName: 'PreInvocation', invocationNum: 0 },
+    });
+    assert.deepEqual(pre, {});
+    assert.equal(runtime.manager.getSnapshot().sessions[0].queue.length, 1);
+  } finally {
+    runtime.stopBackground();
+    await new Promise((r) => server.close(r));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

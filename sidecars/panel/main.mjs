@@ -10,7 +10,7 @@ import {
   getDispatcherStatus,
 } from './lib/dispatcher.mjs';
 import { sendDesktopNotification } from './lib/notifier.mjs';
-import { SessionQueueManager } from './lib/queue-manager.mjs';
+import { SessionQueueManager, usesNativeDispatch } from './lib/queue-manager.mjs';
 import {
   startTopbarLoop,
   stopBridgeServer,
@@ -139,6 +139,8 @@ export function createAgyFoldRuntime({
   const sseClients = new Set();
   /** @type {Array<object>} */
   const recentHookEvents = [];
+  /** @type {Array<object>} */
+  const recentDispatchEvents = [];
   /** @type {Set<string>} */
   const dispatchInFlight = new Set();
   /** @type {Map<string, number>} */
@@ -148,8 +150,19 @@ export function createAgyFoldRuntime({
   let tickTimer = null;
 
   function useNativeDispatch() {
-    const cfg = manager.getConfig();
-    return cfg.injectMode !== 'notify' && cfg.dispatchMode !== 'notify' && cfg.dispatchMode !== 'hook';
+    return usesNativeDispatch(manager.getConfig());
+  }
+
+  function logDispatchEvent(conversationId, result) {
+    recentDispatchEvents.unshift({
+      at: Date.now(),
+      shortId: String(conversationId || '').slice(0, 8),
+      ok: Boolean(result?.ok),
+      status: result?.status || '',
+      reason: result?.reason || '',
+      method: result?.method || '',
+    });
+    if (recentDispatchEvents.length > 20) recentDispatchEvents.length = 20;
   }
 
   async function tryDispatchHead(conversationId, { ignoreCooldown = false } = {}) {
@@ -191,13 +204,16 @@ export function createAgyFoldRuntime({
       if (result?.ok && result.status === 'triggered') {
         manager.markCompactingStarted(conversationId, head.id);
         dispatchCooldownUntil.delete(conversationId);
+        logDispatchEvent(conversationId, result);
         return result;
       }
       if (result?.reason === 'already_compacted') {
         manager.cancelTask(conversationId, head.id);
       }
       dispatchCooldownUntil.set(conversationId, nowMs + 8_000);
-      return result || { ok: false, status: 'unsupported', reason: 'dispatch_unavailable' };
+      const finalResult = result || { ok: false, status: 'unsupported', reason: 'dispatch_unavailable' };
+      logDispatchEvent(conversationId, finalResult);
+      return finalResult;
     } finally {
       dispatchInFlight.delete(conversationId);
     }
@@ -358,6 +374,7 @@ export function createAgyFoldRuntime({
           ...getDispatcherStatus(),
           dispatchMode: manager.getConfig().dispatchMode,
           injectMode: manager.getConfig().injectMode,
+          recentEvents: recentDispatchEvents,
         });
       }
 
@@ -503,23 +520,14 @@ export function createAgyFoldRuntime({
             }
           }
         }
+        const decision = manager.handlePostInvocation(postPayload);
+        logHookEvent('PostInvocation', postPayload, decision);
         if (useNativeDispatch()) {
-          const savedMode = manager.config.autoInjectCompact;
-          manager.config.autoInjectCompact = false;
-          let decision;
-          try {
-            decision = manager.handlePostInvocation(postPayload);
-          } finally {
-            manager.config.autoInjectCompact = savedMode;
-          }
-          logHookEvent('PostInvocation', postPayload, decision);
           if (existing && existing.queue.length > 0 && decision.state === 'IDLE') {
             scheduleDispatchHead(convId, 350);
           }
           return jsonPayload({ ok: true, action: 'proceed', hookResponse: {} });
         }
-        const decision = manager.handlePostInvocation(postPayload);
-        logHookEvent('PostInvocation', postPayload, decision);
         if (decision.action === 'inject' && decision.command) {
           return jsonPayload({
             ok: true,

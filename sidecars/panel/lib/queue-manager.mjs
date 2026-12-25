@@ -17,6 +17,14 @@ export function buildCompactCommand(focus = '') {
   return cleaned ? `/compact ${cleaned}` : '/compact';
 }
 
+export function usesNativeDispatch(config = DEFAULT_CONFIG) {
+  return (
+    config.injectMode !== 'notify' &&
+    config.dispatchMode !== 'notify' &&
+    config.dispatchMode !== 'hook'
+  );
+}
+
 export class SessionQueueManager extends EventEmitter {
   /**
    * @param {object} [options]
@@ -643,11 +651,12 @@ export class SessionQueueManager extends EventEmitter {
     }
 
     // If a compaction task is already waiting and a new turn is starting from IDLE,
-    // dispatch it right away when autoInjectCompact + userMessage mode is enabled.
+    // dispatch it via Hook inject only in explicit `hook` mode (native modes use LS RPC / agentapi).
     if (
       isTurnStart &&
       session.state === SessionState.IDLE &&
       session.queue.length > 0 &&
+      !usesNativeDispatch(this.config) &&
       this.config.autoInjectCompact &&
       this.config.injectMode === 'userMessage'
     ) {
@@ -699,7 +708,9 @@ export class SessionQueueManager extends EventEmitter {
     }
 
     if (session.queue.length > 0 && payload.turnEnding !== false) {
-      if (this.config.autoInjectCompact && this.config.injectMode === 'userMessage') {
+      if (usesNativeDispatch(this.config)) {
+        // Native LS RPC / agentapi dispatcher handles queued compaction after turn ends.
+      } else if (this.config.autoInjectCompact && this.config.injectMode === 'userMessage') {
         const started = this._dequeueAndStartCompaction(session);
         this.emit('change', this.getSnapshot());
         if (started) {
@@ -752,8 +763,8 @@ export class SessionQueueManager extends EventEmitter {
 
     session.state = SessionState.IDLE;
 
-    // If a task is queued when Stop fires, notify loudly so the user/UI sees it immediately.
-    if (session.queue.length > 0) {
+    // Notify loudly only when manual/notify fallback is active (native modes dispatch automatically).
+    if (session.queue.length > 0 && !usesNativeDispatch(this.config)) {
       const nextTask = session.queue[0];
       this._pushAlert(
         session,

@@ -18,6 +18,7 @@ function makeManager(overrides = {}) {
       hookWaitTimeoutMs: 20000,
       autoInjectCompact: true,
       injectMode: 'userMessage',
+      dispatchMode: 'hook',
       ...overrides,
     },
     now: () => clock,
@@ -305,4 +306,23 @@ test('cacheExpireAction=compact auto-enqueues once in warn window and ignores al
   s = mSwitch.manager.getSnapshot().sessions[0];
   assert.equal(s.queue.length, 1);
   assert.equal(s.queue[0].source, 'cache');
+});
+
+test('native dispatch modes never inject literal /compact text or spam compact-ready alerts in hooks', () => {
+  const { manager, alerts } = makeManager({ dispatchMode: 'auto', injectMode: 'userMessage' });
+  const id = 'conv-native';
+  manager.enqueue(id, { source: 'manual', focus: 'keep errors' });
+
+  const pre = manager.handlePreInvocation({ conversationId: id, invocationNum: 0 });
+  assert.equal(pre.action, 'proceed');
+  assert.equal(manager.getSnapshot().sessions[0].queue.length, 1);
+
+  const post = manager.handlePostInvocation({ conversationId: id, turnEnding: true });
+  assert.equal(post.action, 'proceed');
+  assert.equal(post.state, SessionState.IDLE);
+  assert.equal(manager.getSnapshot().sessions[0].queue.length, 1);
+
+  const stop = manager.handleStop({ conversationId: id });
+  assert.equal(stop.action, 'proceed');
+  assert.equal(alerts.filter((a) => a.type === 'compact-ready').length, 0);
 });
