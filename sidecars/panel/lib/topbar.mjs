@@ -343,12 +343,38 @@ export function stopBridgeServer() {
 
 export function normalizeTopbarPayload(snapshot, bridge = {}) {
   const sessions = Array.isArray(snapshot?.sessions) ? snapshot.sessions : [];
+  const history = Array.isArray(snapshot?.history) ? snapshot.history : [];
   const cfg = snapshot?.config || {};
   return {
+    config: {
+      softThreshold: Number(cfg.softThreshold || 180000),
+      hardThreshold: Number(cfg.hardThreshold || 220000),
+      backoffRatio: Number(cfg.backoffRatio || 1.15),
+      cacheTtlSec: Number(cfg.cacheTtlSec || 300),
+      cacheWarnAheadSec: Number(cfg.cacheWarnAheadSec || 60),
+      minCachedTokens: Number(cfg.minCachedTokens ?? 50000),
+      compactingTimeoutSec: Number(cfg.compactingTimeoutSec || 90),
+      hookWaitTimeoutMs: Number(cfg.hookWaitTimeoutMs || 20000),
+      enableDesktopNotify: cfg.enableDesktopNotify !== false,
+      injectMode: cfg.injectMode === 'notify' ? 'notify' : 'userMessage',
+      dispatchMode: String(cfg.dispatchMode || 'auto'),
+    },
     softThreshold: Number(cfg.softThreshold || 180000),
     hardThreshold: Number(cfg.hardThreshold || 220000),
     bridgePort: Number(bridge?.port || 0),
     bridgeToken: String(bridge?.token || ''),
+    history: history.slice(0, 50).map((h) => ({
+      id: String(h.id || ''),
+      conversationId: String(h.conversationId || ''),
+      title: String(h.title || ''),
+      source: String(h.source || 'manual'),
+      status: String(h.status || 'completed'),
+      focus: String(h.focus || ''),
+      finishedAt: Number(h.finishedAt || 0),
+      beforeTokens: Number(h.beforeTokens || 0),
+      afterTokens: h.afterTokens === null || h.afterTokens === undefined ? null : Number(h.afterTokens),
+      savedRatio: h.savedRatio === null || h.savedRatio === undefined ? null : Number(h.savedRatio),
+    })),
     sessions: sessions.slice(0, MAX_POPOVER_SESSIONS).map((s) => ({
       conversationId: String(s.conversationId || ''),
       shortId: String(s.shortId || String(s.conversationId || '').slice(0, 8)),

@@ -1,7 +1,7 @@
 // Injected into the Antigravity renderer window via CDP.
-// Dual Shadow DOM design:
+// Dual Shadow DOM design with full feature parity to the sidebar panel:
 //   1. capsuleHost -> flow-docked inside the native titlebar flex group (zero-lag following)
-//   2. portalHost  -> mounted on document.body (no clipping under titlebar/sidebar stacking contexts)
+//   2. portalHost  -> mounted on document.body (tabs, full settings, focus notes, history, actions)
 function mountAgyFoldTopbar(config) {
   const HOST_ID = config.hostId;
   const PORTAL_ID = config.portalId || `${HOST_ID}-portal`;
@@ -59,9 +59,27 @@ function mountAgyFoldTopbar(config) {
 
   const st = {
     open: false,
+    tab: 'sessions', // 'sessions' | 'history'
+    settingsOpen: false,
     busy: false,
     banner: null,
     sessions: Array.isArray(initialPayload.sessions) ? initialPayload.sessions : [],
+    history: Array.isArray(initialPayload.history) ? initialPayload.history : [],
+    config: initialPayload.config || {
+      softThreshold: 180000,
+      hardThreshold: 220000,
+      backoffRatio: 1.15,
+      cacheTtlSec: 300,
+      cacheWarnAheadSec: 60,
+      minCachedTokens: 50000,
+      compactingTimeoutSec: 90,
+      hookWaitTimeoutMs: 20000,
+      enableDesktopNotify: true,
+      injectMode: 'userMessage',
+      dispatchMode: 'auto',
+    },
+    focusOpen: new Set(),
+    focusDrafts: new Map(),
     dockKind: 'fixed',
     lastPopSig: '',
   };
@@ -78,6 +96,13 @@ function mountAgyFoldTopbar(config) {
     if (v >= 100000) return `${Math.round(v / 1000)}K`;
     if (v >= 1000) return `${(v / 1000).toFixed(1)}K`;
     return `${v}`;
+  };
+
+  const fmtTime = (ts) => {
+    if (!ts) return '';
+    const d = new Date(ts);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   };
 
   const api = async (path, method = 'GET', body) => {
@@ -105,7 +130,7 @@ function mountAgyFoldTopbar(config) {
     return data;
   };
 
-  // --- Host theme sampling (native CSS variables + body luminance fallback) ---
+  // --- Host theme sampling ---
   const parseLuminance = (colorStr) => {
     const m = String(colorStr || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
     if (!m) return null;
@@ -268,7 +293,7 @@ function mountAgyFoldTopbar(config) {
     const cr = capsuleHost.getBoundingClientRect();
     const rightEdge = getRightSidebarLeftEdge(vw);
     const maxRight = rightEdge > 0 ? Math.min(vw - 8, rightEdge - 8) : vw - 8;
-    const popW = Math.min(320, Math.max(220, maxRight - 8));
+    const popW = Math.min(356, Math.max(240, maxRight - 8));
     const top = Math.max(8, Math.min(vh - 120, Math.round(cr.bottom + 6)));
     let left = Math.round(cr.right - popW);
     left = Math.max(8, Math.min(maxRight - popW, left));
@@ -305,7 +330,119 @@ function mountAgyFoldTopbar(config) {
     }
   });
 
-  // --- Rendering ---
+  // --- Build static popover shell once so settings/focus inputs keep focus cleanly ---
+  popEl.innerHTML = `
+    <div class="pop-head">
+      <span class="pop-title">AgyFold</span>
+      <div class="pop-actions">
+        <div class="segmented" role="tablist" aria-label="视图切换" data-role="tabs">
+          <button class="seg-btn active" type="button" role="tab" aria-selected="true" data-tab="sessions">
+            <span>会话</span><span class="tab-badge" data-role="sessions-count">0</span>
+          </button>
+          <button class="seg-btn" type="button" role="tab" aria-selected="false" data-tab="history">
+            <span>记录</span><span class="tab-badge" data-role="history-count" hidden>0</span>
+          </button>
+        </div>
+        <button class="icon-btn" type="button" data-action="settings" title="阈值与策略设置" aria-label="阈值与策略设置">
+          <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 4.2h11M2.5 8h11M2.5 11.8h11"/><circle cx="5.5" cy="4.2" r="1.4" fill="var(--af-bg)"/><circle cx="10.5" cy="8" r="1.4" fill="var(--af-bg)"/><circle cx="6.8" cy="11.8" r="1.4" fill="var(--af-bg)"/></svg>
+        </button>
+        <button class="icon-btn" type="button" data-action="refresh" title="刷新" aria-label="刷新">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3h-3"/></svg>
+        </button>
+        <button class="icon-btn" type="button" data-action="close" title="关闭" aria-label="关闭">×</button>
+      </div>
+    </div>
+    <form class="settings-drawer" data-role="settings" autocomplete="off" hidden>
+      <div class="settings-grid">
+        <label class="field"><span class="field-label">软阈值 (K)</span><input class="input" data-cfg="softThreshold" type="number" min="1" max="5000" required /></label>
+        <label class="field"><span class="field-label">硬阈值 (K)</span><input class="input" data-cfg="hardThreshold" type="number" min="1" max="5000" required /></label>
+        <label class="field"><span class="field-label">Cache TTL (秒)</span><input class="input" data-cfg="cacheTtlSec" type="number" min="30" max="7200" required /></label>
+        <label class="field"><span class="field-label">提前预警 (秒)</span><input class="input" data-cfg="cacheWarnAheadSec" type="number" min="5" max="3600" required /></label>
+        <label class="field"><span class="field-label">最小缓存 (K)</span><input class="input" data-cfg="minCachedTokens" type="number" min="0" max="5000" required /></label>
+        <label class="field"><span class="field-label">熔断倍率</span><input class="input" data-cfg="backoffRatio" type="number" min="1.05" max="2.5" step="0.05" required /></label>
+        <label class="field"><span class="field-label">压缩兜底 (秒)</span><input class="input" data-cfg="compactingTimeoutSec" type="number" min="15" max="600" required /></label>
+        <label class="field"><span class="field-label">Hook 等待 (ms)</span><input class="input" data-cfg="hookWaitTimeoutMs" type="number" min="1000" max="23000" step="1000" required /></label>
+      </div>
+      <div class="settings-divider"></div>
+      <div class="settings-row">
+        <span class="field-label">触发方式</span>
+        <div class="segmented" data-role="dispatch-seg">
+          <button class="seg-btn active" type="button" data-dispatch="auto">自动</button>
+          <button class="seg-btn" type="button" data-dispatch="agentapi">CLI</button>
+          <button class="seg-btn" type="button" data-dispatch="notify">仅提醒</button>
+        </div>
+      </div>
+      <label class="toggle-row">
+        <span>桌面通知</span>
+        <input type="checkbox" class="switch-input" data-cfg="enableDesktopNotify" />
+        <span class="switch-track" aria-hidden="true"></span>
+      </label>
+      <div class="settings-footer">
+        <button class="btn btn-primary" style="flex:0 0 auto" type="submit" data-role="save-settings">保存并生效</button>
+      </div>
+    </form>
+    <div class="banner" data-role="banner" hidden></div>
+    <div class="pop-body" data-role="body"></div>
+  `;
+
+  const refs = {
+    tabs: popEl.querySelector('[data-role="tabs"]'),
+    sessionsCount: popEl.querySelector('[data-role="sessions-count"]'),
+    historyCount: popEl.querySelector('[data-role="history-count"]'),
+    settingsBtn: popEl.querySelector('[data-action="settings"]'),
+    settingsForm: popEl.querySelector('[data-role="settings"]'),
+    dispatchSeg: popEl.querySelector('[data-role="dispatch-seg"]'),
+    saveSettingsBtn: popEl.querySelector('[data-role="save-settings"]'),
+    banner: popEl.querySelector('[data-role="banner"]'),
+    body: popEl.querySelector('[data-role="body"]'),
+  };
+
+  let bannerTimer = null;
+  onDispose(() => clearTimeout(bannerTimer));
+  const setBanner = (text, type = 'info', autoHideMs = 3800) => {
+    clearTimeout(bannerTimer);
+    if (!text) {
+      refs.banner.hidden = true;
+      refs.banner.textContent = '';
+      return;
+    }
+    refs.banner.className = `banner ${type}`;
+    refs.banner.innerHTML = `<span>${esc(text)}</span><button class="banner-close" type="button" data-action="close-banner" aria-label="关闭">×</button>`;
+    refs.banner.hidden = false;
+    if (autoHideMs > 0) {
+      bannerTimer = setTimeout(() => {
+        refs.banner.hidden = true;
+      }, autoHideMs);
+    }
+  };
+
+  const fillSettings = (cfg) => {
+    if (!cfg) return;
+    const setVal = (key, val) => {
+      const el = refs.settingsForm.querySelector(`[data-cfg="${key}"]`);
+      if (el) el.value = val;
+    };
+    setVal('softThreshold', Math.round((cfg.softThreshold || 180000) / 1000));
+    setVal('hardThreshold', Math.round((cfg.hardThreshold || 220000) / 1000));
+    setVal('cacheTtlSec', cfg.cacheTtlSec || 300);
+    setVal('cacheWarnAheadSec', cfg.cacheWarnAheadSec || 60);
+    setVal('minCachedTokens', Math.round((cfg.minCachedTokens ?? 50000) / 1000));
+    setVal('backoffRatio', cfg.backoffRatio || 1.15);
+    setVal('compactingTimeoutSec', cfg.compactingTimeoutSec || 90);
+    setVal('hookWaitTimeoutMs', cfg.hookWaitTimeoutMs || 20000);
+    const notifyEl = refs.settingsForm.querySelector('[data-cfg="enableDesktopNotify"]');
+    if (notifyEl) notifyEl.checked = cfg.enableDesktopNotify !== false;
+    const mode =
+      cfg.dispatchMode === 'notify' || cfg.injectMode === 'notify'
+        ? 'notify'
+        : cfg.dispatchMode === 'agentapi'
+          ? 'agentapi'
+          : 'auto';
+    for (const b of refs.dispatchSeg.querySelectorAll('.seg-btn')) {
+      b.classList.toggle('active', b.dataset.dispatch === mode);
+    }
+  };
+
   const renderPill = () => {
     syncTheme();
     const primary = st.sessions[0];
@@ -350,127 +487,223 @@ function mountAgyFoldTopbar(config) {
     }
   };
 
-  let bannerTimer = null;
-  onDispose(() => clearTimeout(bannerTimer));
-  const setBanner = (text, type = 'info') => {
-    clearTimeout(bannerTimer);
-    st.banner = text ? { text, type } : null;
-    renderPopover();
-    if (text) {
-      bannerTimer = setTimeout(() => {
-        if (st.banner && st.banner.text === text) {
-          st.banner = null;
-          renderPopover();
-        }
-      }, 3200);
+  const renderSessionsBody = () => {
+    const active = portalRoot.activeElement;
+    const focusedId = active?.dataset?.focusFor || '';
+    const selStart = active?.selectionStart ?? null;
+
+    if (!st.sessions.length) {
+      refs.body.innerHTML = '<div class="empty">暂无活跃会话</div>';
+      return;
     }
+
+    refs.body.innerHTML = st.sessions
+      .map((s) => {
+        const cacheTxt = s.compacted
+          ? '已压缩 · 下轮刷新'
+          : s.cachedTokens > 0
+            ? s.cacheStatus === 'expired'
+              ? `Cache ${fmtK(s.cachedTokens)} 过期`
+              : `Cache ${fmtK(s.cachedTokens)} · ${s.cacheRemainingSec}s`
+            : '无缓存';
+        const tokTxt = s.compacted
+          ? s.preCompactTokens > 0
+            ? `原 ${fmtK(s.preCompactTokens)} · 下轮刷新`
+            : '已压缩'
+          : `${fmtK(s.totalInputTokens)} / ${fmtK(s.effectiveHardThreshold)}`;
+        const cardCls = [
+          'card',
+          s.cacheAlertActive ? 'cache-warn' : '',
+          s.thresholdLevel === 'hard' ? 'hard' : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        const primaryCls = s.compacted
+          ? 'btn btn-grow'
+          : s.cacheAlertActive
+            ? 'btn btn-warn'
+            : 'btn btn-primary';
+        const primaryLabel = s.compacted
+          ? '已压缩（待新回合）'
+          : s.cacheAlertActive
+            ? '趁缓存立即压缩'
+            : '排队压缩';
+        const badges = [
+          s.product === 'cli' ? '<span class="tag">CLI</span>' : '',
+          s.compacted ? '<span class="tag IDLE">已压缩</span>' : '',
+          s.backoffActive ? `<span class="tag warn">熔断 #${s.backoffLevel}</span>` : '',
+          `<span class="tag ${esc(s.state)}">${esc(s.state)}</span>`,
+        ]
+          .filter(Boolean)
+          .join('');
+        const focusRow = st.focusOpen.has(s.conversationId)
+          ? `<form class="focus-row" data-focus-form="${esc(s.conversationId)}"><input class="input" type="text" data-focus-for="${esc(s.conversationId)}" placeholder="保留重点（如：报错堆栈）" value="${esc(st.focusDrafts.get(s.conversationId) || '')}" /><button class="btn" type="submit" ${st.busy ? 'disabled' : ''}>入队</button></form>`
+          : '';
+        const queueHtml = (s.queue || [])
+          .map(
+            (q, idx) =>
+              `<div class="queue-row"><span class="queue-text">#${idx + 1} [${esc(q.source)}] ${esc(q.focus || '/compact')}</span><button class="queue-cancel" type="button" data-cancel="${esc(s.conversationId)}" data-task="${esc(q.id)}" title="取消">×</button></div>`
+          )
+          .join('');
+        const resetBtn =
+          s.state === 'COMPACTING' || s.backoffActive
+            ? `<button class="btn btn-icon-sm" type="button" data-reset="${esc(s.conversationId)}" title="强制重置状态与熔断" aria-label="强制重置状态" ${st.busy ? 'disabled' : ''}><svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a5 5 0 1 0 1.4-3.5L3 6"/><path d="M3 3v3h3"/></svg></button>`
+            : '';
+
+        return `
+          <div class="${cardCls}">
+            <div class="card-head">
+              <div class="card-title-wrap">
+                <span class="dot ${s.state === 'COMPACTING' ? 'compacting' : s.thresholdLevel === 'hard' ? 'danger' : s.thresholdLevel === 'soft' || s.cacheAlertActive ? 'warn' : ''}"></span>
+                <span class="card-title" title="${esc(s.conversationId)}">${esc(s.title || s.shortId)}</span>
+              </div>
+              <div class="card-badges">${badges}</div>
+            </div>
+            <div class="meter">
+              <div class="meter-fill ${esc(s.thresholdLevel)}" style="width:${Math.max(0, Math.min(100, s.usagePct))}%"></div>
+              <span class="meter-tick" style="left:${Math.max(0, Math.min(100, s.softTickPct ?? 80))}%" title="软阈值 ${fmtK(s.softThreshold)}"></span>
+            </div>
+            <div class="meta mono">
+              <span>${tokTxt}</span>
+              <span>${cacheTxt}</span>
+            </div>
+            <div class="actions">
+              <button class="${primaryCls}" type="button" data-enqueue="${esc(s.conversationId)}" data-source="${s.cacheAlertActive ? 'cache' : 'manual'}" ${st.busy || s.compacted ? 'disabled' : ''}>${primaryLabel}</button>
+              <button class="btn btn-icon-sm" type="button" data-focus-toggle="${esc(s.conversationId)}" title="填写保留重点" aria-label="填写保留重点">注</button>
+              <button class="btn btn-icon-sm" type="button" data-copy="${esc(s.lastCompactCommand || '/compact')}" title="复制 ${esc(s.lastCompactCommand || '/compact')}" aria-label="复制 /compact 指令"><svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="8" height="8" rx="1.5"/><path d="M3 10.5V4a1 1 0 0 1 1-1h6.5"/></svg></button>
+              ${resetBtn}
+            </div>
+            ${focusRow}
+            ${queueHtml}
+          </div>
+        `;
+      })
+      .join('');
+
+    if (focusedId) {
+      const next = refs.body.querySelector(`[data-focus-for="${CSS.escape(focusedId)}"]`);
+      if (next) {
+        next.focus();
+        if (selStart !== null) next.setSelectionRange(selStart, selStart);
+      }
+    }
+  };
+
+  const renderHistoryBody = () => {
+    const list = st.history || [];
+    const statusMap = {
+      completed: ['完成', 'IDLE'],
+      backoff: ['熔断', 'warn'],
+      timeout: ['超时', 'danger'],
+      reset: ['重置', ''],
+      notified: ['提醒', 'BUSY'],
+    };
+    if (!list.length) {
+      refs.body.innerHTML = `<div class="history-head"><span>0 条记录</span></div><div class="empty">暂无压缩记录</div>`;
+      return;
+    }
+    const itemsHtml = list
+      .map((h) => {
+        const [label, cls] = statusMap[h.status] || ['完成', ''];
+        const tokText =
+          h.afterTokens !== null && h.afterTokens !== undefined
+            ? `${fmtK(h.beforeTokens)} → ${fmtK(h.afterTokens)}${h.savedRatio !== null ? ` (-${h.savedRatio}%)` : ''}`
+            : `${fmtK(h.beforeTokens)} → —`;
+        return `
+          <div class="history-item">
+            <div class="history-top">
+              <span class="history-title">${esc(h.title || String(h.conversationId || '').slice(0, 8))}</span>
+              <span class="tag ${cls}">${label}</span>
+            </div>
+            ${h.focus ? `<div class="history-focus">${esc(h.focus)}</div>` : ''}
+            <div class="history-meta mono">
+              <span>${tokText}</span>
+              <span>${esc(h.source)} · ${fmtTime(h.finishedAt)}</span>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+    refs.body.innerHTML = `<div class="history-head"><span>${list.length} 条记录</span><button class="ghost-btn" type="button" data-action="clear-history">清空</button></div>${itemsHtml}`;
   };
 
   const renderPopover = () => {
     popEl.hidden = !st.open;
     if (!st.open) return;
 
-    const bannerHtml = st.banner
-      ? `<div class="banner ${esc(st.banner.type)}"><span>${esc(st.banner.text)}</span></div>`
-      : '';
+    refs.sessionsCount.textContent = String(st.sessions.length);
+    refs.historyCount.textContent = String(st.history.length);
+    refs.historyCount.hidden = st.history.length === 0;
+    for (const b of refs.tabs.querySelectorAll('.seg-btn')) {
+      const active = b.dataset.tab === st.tab;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-selected', String(active));
+    }
+    refs.settingsBtn.classList.toggle('active', st.settingsOpen);
+    refs.settingsForm.hidden = !st.settingsOpen;
 
-    const cardsHtml = st.sessions.length
-      ? st.sessions
-          .map((s) => {
-            const cacheTxt = s.compacted
-              ? '已压缩 · 下轮刷新'
-              : s.cachedTokens > 0
-                ? s.cacheStatus === 'expired'
-                  ? `Cache ${fmtK(s.cachedTokens)} 过期`
-                  : `Cache ${fmtK(s.cachedTokens)} · ${s.cacheRemainingSec}s`
-                : '无缓存';
-            const tokTxt = s.compacted
-              ? s.preCompactTokens > 0
-                ? `原 ${fmtK(s.preCompactTokens)}`
-                : '已压缩'
-              : `${fmtK(s.totalInputTokens)} / ${fmtK(s.effectiveHardThreshold)}`;
-            const cardCls = [
-              'card',
-              s.cacheAlertActive ? 'cache-warn' : '',
-              s.thresholdLevel === 'hard' ? 'hard' : '',
-            ]
-              .filter(Boolean)
-              .join(' ');
-            const primaryCls = s.compacted
-              ? 'btn'
-              : s.cacheAlertActive
-                ? 'btn btn-warn'
-                : 'btn btn-primary';
-            const primaryLabel = s.compacted
-              ? '已压缩'
-              : s.cacheAlertActive
-                ? '趁缓存立即压缩'
-                : '排队压缩';
-            const queueHtml = (s.queue || [])
-              .map(
-                (q, idx) =>
-                  `<div class="queue-row"><span>#${idx + 1} [${esc(q.source)}] ${esc(q.focus || '/compact')}</span><button class="queue-cancel" type="button" data-cancel="${esc(s.conversationId)}" data-task="${esc(q.id)}" title="取消">×</button></div>`
-              )
-              .join('');
-
-            return `
-              <div class="${cardCls}">
-                <div class="card-head">
-                  <span class="card-title" title="${esc(s.conversationId)}">${esc(s.title || s.shortId)}</span>
-                  <span class="tag ${esc(s.compacted ? 'IDLE' : s.state)}">${esc(s.compacted ? '已压缩' : s.state)}</span>
-                </div>
-                <div class="meter">
-                  <div class="meter-fill ${esc(s.thresholdLevel)}" style="width:${Math.max(0, Math.min(100, s.usagePct))}%"></div>
-                </div>
-                <div class="meta mono">
-                  <span>${tokTxt}</span>
-                  <span>${cacheTxt}</span>
-                </div>
-                <div class="actions">
-                  <button class="${primaryCls}" type="button" data-enqueue="${esc(s.conversationId)}" data-source="${s.cacheAlertActive ? 'cache' : 'manual'}" ${st.busy || s.compacted ? 'disabled' : ''}>${primaryLabel}</button>
-                  <button class="btn" type="button" data-copy="${esc(s.lastCompactCommand || '/compact')}" title="复制 /compact 指令">复制</button>
-                  ${
-                    s.state === 'COMPACTING' || s.backoffActive
-                      ? `<button class="btn" type="button" data-reset="${esc(s.conversationId)}" ${st.busy ? 'disabled' : ''}>重置</button>`
-                      : ''
-                  }
-                </div>
-                ${queueHtml}
-              </div>
-            `;
-          })
-          .join('')
-      : '<div class="empty">暂无活跃会话</div>';
-
-    popEl.innerHTML = `
-      <div class="pop-head">
-        <span class="pop-title">AgyFold</span>
-        <div class="pop-actions">
-          <button class="icon-btn" type="button" data-action="refresh" title="刷新" aria-label="刷新">
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3h-3"/></svg>
-          </button>
-          <button class="icon-btn" type="button" data-action="close" title="关闭" aria-label="关闭">×</button>
-        </div>
-      </div>
-      ${bannerHtml}
-      <div class="pop-body">${cardsHtml}</div>
-    `;
+    if (st.tab === 'sessions') {
+      renderSessionsBody();
+    } else {
+      renderHistoryBody();
+    }
     st.lastPopSig = '';
     positionPortalPopover();
+  };
+
+  const refreshState = async () => {
+    const data = await api('/api/state', 'GET');
+    st.sessions = data.sessions || [];
+    st.history = data.history || [];
+    if (data.config) st.config = { ...st.config, ...data.config };
+    if (st.settingsOpen && !portalRoot.activeElement?.matches?.('[data-cfg]')) {
+      // Keep user edits intact while settings drawer is open
+    }
+    renderPill();
+    renderPopover();
   };
 
   const setPopoverOpen = (nextOpen) => {
     st.open = Boolean(nextOpen);
     renderPill();
-    renderPopover();
     if (st.open) {
-      void api('/api/state', 'GET')
-        .then((data) => {
-          st.sessions = data.sessions || [];
-          renderPill();
-          renderPopover();
-        })
-        .catch(() => {});
+      if (st.settingsOpen) fillSettings(st.config);
+      renderPopover();
+      void refreshState().catch(() => {});
+    } else {
+      popEl.hidden = true;
+    }
+  };
+
+  const doEnqueue = async (conversationId, focus, source) => {
+    st.busy = true;
+    renderPopover();
+    try {
+      const res = await api('/api/queue', 'POST', { conversationId, source, focus });
+      st.focusDrafts.delete(conversationId);
+      st.focusOpen.delete(conversationId);
+      st.sessions = res.snapshot?.sessions || st.sessions;
+      st.history = res.snapshot?.history || st.history;
+      if (res.dispatched) {
+        setBanner(`已触发原生 /compact 压缩${res.dispatchMethod ? ` (${res.dispatchMethod})` : ''}`, 'ok');
+      } else if (res.dispatchReason === 'already_compacted') {
+        setBanner('当前会话已压缩，无需重复执行', 'info');
+      } else if (
+        res.dispatchReason === 'main_running' ||
+        res.dispatchReason === 'subagent_running' ||
+        res.dispatchReason === 'step_busy_or_waiting' ||
+        !res.immediate
+      ) {
+        setBanner(`已排队（第 ${res.queueLength} 位），当前任务结束后自动压缩`, 'info');
+      } else {
+        setBanner(`已入队（${res.dispatchReason || '等待中'}），可点复制`, 'warn');
+      }
+    } catch (err) {
+      setBanner(err.message, 'error');
+    } finally {
+      st.busy = false;
+      renderPill();
+      renderPopover();
     }
   };
 
@@ -496,17 +729,90 @@ function mountAgyFoldTopbar(config) {
   pillBtn.addEventListener('click', onPillClick);
   onDispose(() => pillBtn.removeEventListener('click', onPillClick));
 
+  const onPopInput = (e) => {
+    const inp = e.target.closest('[data-focus-for]');
+    if (inp) {
+      st.focusDrafts.set(inp.dataset.focusFor, inp.value);
+    }
+  };
+  const onPopSubmit = async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    if (form === refs.settingsForm) {
+      const getNum = (k) => Number(refs.settingsForm.querySelector(`[data-cfg="${k}"]`)?.value);
+      const activeModeBtn = refs.dispatchSeg.querySelector('.seg-btn.active');
+      const dispatchMode = activeModeBtn?.dataset?.dispatch || 'auto';
+      const payload = {
+        softThreshold: getNum('softThreshold') * 1000,
+        hardThreshold: getNum('hardThreshold') * 1000,
+        cacheTtlSec: getNum('cacheTtlSec'),
+        cacheWarnAheadSec: getNum('cacheWarnAheadSec'),
+        minCachedTokens: getNum('minCachedTokens') * 1000,
+        backoffRatio: getNum('backoffRatio'),
+        compactingTimeoutSec: getNum('compactingTimeoutSec'),
+        hookWaitTimeoutMs: getNum('hookWaitTimeoutMs'),
+        dispatchMode,
+        injectMode: dispatchMode === 'notify' ? 'notify' : 'userMessage',
+        enableDesktopNotify: Boolean(
+          refs.settingsForm.querySelector('[data-cfg="enableDesktopNotify"]')?.checked
+        ),
+      };
+      refs.saveSettingsBtn.disabled = true;
+      try {
+        const res = await api('/api/config', 'POST', payload);
+        st.config = res.config || payload;
+        fillSettings(st.config);
+        setBanner('配置已保存并热生效', 'ok', 2600);
+      } catch (err) {
+        setBanner(err.message, 'error');
+      } finally {
+        refs.saveSettingsBtn.disabled = false;
+      }
+      return;
+    }
+    const convId = form.dataset?.focusForm;
+    if (convId) {
+      const focus = (st.focusDrafts.get(convId) || '').trim();
+      await doEnqueue(convId, focus, 'manual');
+    }
+  };
+
   const onPopClick = async (e) => {
+    const tabBtn = e.target.closest('[data-tab]');
+    if (tabBtn) {
+      st.tab = tabBtn.dataset.tab;
+      renderPopover();
+      return;
+    }
+    const dispBtn = e.target.closest('[data-dispatch]');
+    if (dispBtn) {
+      for (const b of refs.dispatchSeg.querySelectorAll('.seg-btn')) {
+        b.classList.toggle('active', b === dispBtn);
+      }
+      return;
+    }
     const btn = e.target.closest('button');
     if (!btn) return;
     if (btn.dataset.action === 'close') {
       setPopoverOpen(false);
       return;
     }
+    if (btn.dataset.action === 'close-banner') {
+      setBanner('');
+      return;
+    }
+    if (btn.dataset.action === 'settings') {
+      st.settingsOpen = !st.settingsOpen;
+      if (st.settingsOpen) fillSettings(st.config);
+      renderPopover();
+      return;
+    }
     if (btn.dataset.action === 'refresh') {
       try {
         const snap = await api('/api/refresh', 'POST');
         st.sessions = snap.sessions || st.sessions;
+        st.history = snap.history || st.history;
+        if (snap.config) st.config = { ...st.config, ...snap.config };
         renderPill();
         renderPopover();
       } catch (err) {
@@ -514,37 +820,27 @@ function mountAgyFoldTopbar(config) {
       }
       return;
     }
-    if (btn.dataset.enqueue) {
-      st.busy = true;
-      renderPopover();
+    if (btn.dataset.action === 'clear-history') {
       try {
-        const res = await api('/api/queue', 'POST', {
-          conversationId: btn.dataset.enqueue,
-          source: btn.dataset.source || 'manual',
-          focus: '',
-        });
-        st.sessions = res.snapshot?.sessions || st.sessions;
-        if (res.dispatched) {
-          setBanner('已触发原生 /compact 压缩', 'ok');
-        } else if (res.dispatchReason === 'already_compacted') {
-          setBanner('当前会话已压缩', 'info');
-        } else if (
-          res.dispatchReason === 'main_running' ||
-          res.dispatchReason === 'subagent_running' ||
-          res.dispatchReason === 'step_busy_or_waiting' ||
-          !res.immediate
-        ) {
-          setBanner(`已排队（第 ${res.queueLength} 位），结束后自动压缩`, 'info');
-        } else {
-          setBanner(`已入队（${res.dispatchReason || '等待中'}），可点复制`, 'warn');
-        }
+        await api('/api/history/clear', 'POST');
+        st.history = [];
+        renderPopover();
       } catch (err) {
         setBanner(err.message, 'error');
-      } finally {
-        st.busy = false;
-        renderPill();
-        renderPopover();
       }
+      return;
+    }
+    if (btn.dataset.focusToggle) {
+      const id = btn.dataset.focusToggle;
+      if (st.focusOpen.has(id)) st.focusOpen.delete(id);
+      else st.focusOpen.add(id);
+      renderPopover();
+      return;
+    }
+    if (btn.dataset.enqueue) {
+      const id = btn.dataset.enqueue;
+      const focus = (st.focusDrafts.get(id) || '').trim();
+      await doEnqueue(id, focus, btn.dataset.source || 'manual');
       return;
     }
     if (btn.dataset.copy) {
@@ -565,6 +861,7 @@ function mountAgyFoldTopbar(config) {
           conversationId: btn.dataset.reset,
         });
         st.sessions = res.snapshot?.sessions || st.sessions;
+        st.history = res.snapshot?.history || st.history;
         setBanner('已重置会话状态', 'ok');
       } catch (err) {
         setBanner(err.message, 'error');
@@ -589,8 +886,15 @@ function mountAgyFoldTopbar(config) {
       }
     }
   };
+
+  popEl.addEventListener('input', onPopInput);
+  popEl.addEventListener('submit', onPopSubmit);
   popEl.addEventListener('click', onPopClick);
-  onDispose(() => popEl.removeEventListener('click', onPopClick));
+  onDispose(() => {
+    popEl.removeEventListener('input', onPopInput);
+    popEl.removeEventListener('submit', onPopSubmit);
+    popEl.removeEventListener('click', onPopClick);
+  });
 
   const onDocClick = (e) => {
     if (!st.open) return;
@@ -657,7 +961,6 @@ function mountAgyFoldTopbar(config) {
     onDispose(() => mq.removeEventListener?.('change', onMq));
   }
 
-  // Expose lightweight probe, hot-rebind, incremental sync, and deterministic cleanup
   capsuleHost.__agyfoldProbe = () => {
     const r = capsuleHost.getBoundingClientRect();
     return {
@@ -683,6 +986,8 @@ function mountAgyFoldTopbar(config) {
       };
     }
     st.sessions = Array.isArray(payload?.sessions) ? payload.sessions : st.sessions;
+    if (Array.isArray(payload?.history)) st.history = payload.history;
+    if (payload?.config) st.config = { ...st.config, ...payload.config };
     renderPill();
     if (st.open) renderPopover();
     return { synced: true };
