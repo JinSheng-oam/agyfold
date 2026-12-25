@@ -108,6 +108,8 @@ export class SessionQueueManager extends EventEmitter {
         cacheWarned: false,
         cacheAlertActive: false,
         // Compaction tracking
+        compacted: false,
+        preCompactTokens: 0,
         activeCompaction: null,
         awaitingPostCompactCheck: false,
         lastCompactionAt: 0,
@@ -240,6 +242,12 @@ export class SessionQueueManager extends EventEmitter {
     const effectiveHard = session.effectiveHardThreshold || baseHard;
 
     // Reset hysteresis flags when tokens fall back below baseline
+    if (session.compacted) {
+      session.softWarned = false;
+      session.hardAutoQueuedForRun = false;
+      session.cacheAlertActive = false;
+      return;
+    }
     if (tokens < Math.round(soft * SOFT_RESET_RATIO)) {
       session.softWarned = false;
     }
@@ -288,10 +296,10 @@ export class SessionQueueManager extends EventEmitter {
   }
 
   _computeCacheStatus(session, ts = this.now()) {
-    if (session.cachedTokens <= 0 || session.lastRequestAt <= 0) {
+    if (session.compacted || session.cachedTokens <= 0 || session.lastRequestAt <= 0) {
       return {
         remainingSec: 0,
-        status: 'none',
+        status: session.compacted ? 'reset' : 'none',
         inWarnWindow: false,
       };
     }
@@ -773,6 +781,25 @@ export class SessionQueueManager extends EventEmitter {
       }
     }
 
+    if (snapshot.isPostCheckpoint === true) {
+      if (!session.compacted) {
+        session.compacted = true;
+        session.preCompactTokens =
+          snapshot.checkpoint?.usage?.totalInputTokens ||
+          snapshot.usage?.totalInputTokens ||
+          session.totalInputTokens ||
+          0;
+        session.softWarned = false;
+        session.hardAutoQueuedForRun = false;
+        session.cacheAlertActive = false;
+        session.cacheWarned = false;
+        changed = true;
+      }
+    } else if (snapshot.usage && snapshot.usage.type !== 'CHECKPOINT' && session.compacted) {
+      session.compacted = false;
+      changed = true;
+    }
+
     const usage = snapshot.usage;
     if (usage) {
       const isNewStep = usage.stepIndex >= 0 && usage.stepIndex > session.lastStepIndex;
@@ -788,31 +815,43 @@ export class SessionQueueManager extends EventEmitter {
       }
 
       if (isNewStep || isNewTokens || (reqTs > 0 && reqTs !== session.lastRequestAt)) {
-        session.totalInputTokens = usage.totalInputTokens;
-        session.uncachedInputTokens = usage.uncachedInputTokens;
-        session.cachedTokens = usage.cachedTokens;
-        session.outputTokens = usage.outputTokens;
-        if (usage.stepIndex >= 0) {
-          session.lastStepIndex = Math.max(session.lastStepIndex, usage.stepIndex);
-        }
-        if (reqTs > session.lastRequestAt) {
-          session.lastRequestAt = reqTs;
-          session.cacheWarned = false;
-        }
-        session.updatedAt = ts;
-        changed = true;
+        if (session.compacted && usage.type === 'CHECKPOINT') {
+          session.preCompactTokens = usage.totalInputTokens;
+          if (usage.stepIndex >= 0) {
+            session.lastStepIndex = Math.max(session.lastStepIndex, usage.stepIndex);
+          }
+          if (reqTs > session.lastRequestAt) {
+            session.lastRequestAt = reqTs;
+          }
+          session.updatedAt = ts;
+          changed = true;
+        } else {
+          session.totalInputTokens = usage.totalInputTokens;
+          session.uncachedInputTokens = usage.uncachedInputTokens;
+          session.cachedTokens = usage.cachedTokens;
+          session.outputTokens = usage.outputTokens;
+          if (usage.stepIndex >= 0) {
+            session.lastStepIndex = Math.max(session.lastStepIndex, usage.stepIndex);
+          }
+          if (reqTs > session.lastRequestAt) {
+            session.lastRequestAt = reqTs;
+            session.cacheWarned = false;
+          }
+          session.updatedAt = ts;
+          changed = true;
 
-        // If awaiting post-compaction token confirmation, finalize anti-loop check now
-        // Wait for a step AFTER the checkpoint itself so we measure true post-compaction tokens
-        if (session.awaitingPostCompactCheck && usage.type !== 'CHECKPOINT') {
-          const pending = session.awaitingPostCompactCheck;
-          session.awaitingPostCompactCheck = false;
-          this._finalizePostCompactCheck(session, pending, usage.totalInputTokens, ts);
-        }
+          // If awaiting post-compaction token confirmation, finalize anti-loop check now
+          // Wait for a step AFTER the checkpoint itself so we measure true post-compaction tokens
+          if (session.awaitingPostCompactCheck && usage.type !== 'CHECKPOINT') {
+            const pending = session.awaitingPostCompactCheck;
+            session.awaitingPostCompactCheck = false;
+            this._finalizePostCompactCheck(session, pending, usage.totalInputTokens, ts);
+          }
 
-        // Only evaluate automatic thresholds on fresh / active updates
-        if (!meta.isInitialSeed) {
-          this._evaluateThresholds(session);
+          // Only evaluate automatic thresholds on fresh / active updates
+          if (!meta.isInitialSeed && !session.compacted) {
+            this._evaluateThresholds(session);
+          }
         }
       }
     } else if (snapshot.lastTimestampMs > session.lastRequestAt) {
@@ -867,12 +906,16 @@ export class SessionQueueManager extends EventEmitter {
   _serializeSession(session, ts = this.now()) {
     const cache = this._computeCacheStatus(session, ts);
     const effectiveHard = session.effectiveHardThreshold || this.config.hardThreshold;
+    const isCompacted = Boolean(session.compacted);
     const pct =
-      effectiveHard > 0 ? Math.min(100, Math.round((session.totalInputTokens / effectiveHard) * 1000) / 10) : 0;
+      !isCompacted && effectiveHard > 0
+        ? Math.min(100, Math.round((session.totalInputTokens / effectiveHard) * 1000) / 10)
+        : 0;
     const softPct =
       effectiveHard > 0 ? Math.min(100, Math.round((this.config.softThreshold / effectiveHard) * 1000) / 10) : 80;
-    const level =
-      session.totalInputTokens >= effectiveHard
+    const level = isCompacted
+      ? 'ok'
+      : session.totalInputTokens >= effectiveHard
         ? 'hard'
         : session.totalInputTokens >= this.config.softThreshold
           ? 'soft'
@@ -885,6 +928,8 @@ export class SessionQueueManager extends EventEmitter {
       title: session.title,
       model: session.model,
       state: session.state,
+      compacted: isCompacted,
+      preCompactTokens: session.preCompactTokens || 0,
       totalInputTokens: session.totalInputTokens,
       uncachedInputTokens: session.uncachedInputTokens,
       cachedTokens: session.cachedTokens,

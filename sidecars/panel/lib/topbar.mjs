@@ -355,6 +355,8 @@ export function normalizeTopbarPayload(snapshot, bridge = {}) {
       product: String(s.product || 'desktop'),
       title: String(s.title || ''),
       state: String(s.state || 'IDLE'),
+      compacted: Boolean(s.compacted),
+      preCompactTokens: Number(s.preCompactTokens || 0),
       totalInputTokens: Number(s.totalInputTokens || 0),
       cachedTokens: Number(s.cachedTokens || 0),
       softThreshold: Number(s.softThreshold || cfg.softThreshold || 180000),

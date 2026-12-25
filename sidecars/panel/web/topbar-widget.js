@@ -332,7 +332,9 @@ function mountAgyFoldTopbar(config) {
       extra = `<span class="sep">|</span><span class="badge warn">缓存 ${cacheWarn.cacheRemainingSec}s</span>`;
     } else if (primary) {
       if (hasSoft) dotCls += ' warn';
-      extra = `<span class="sep">|</span><span>${fmtK(primary.totalInputTokens)}</span>`;
+      extra = primary.compacted
+        ? `<span class="sep">|</span><span>已压缩</span>`
+        : `<span class="sep">|</span><span>${fmtK(primary.totalInputTokens)}</span>`;
     }
 
     if (totalQueued > 0 && !hasCompact) {
@@ -375,12 +377,18 @@ function mountAgyFoldTopbar(config) {
     const cardsHtml = st.sessions.length
       ? st.sessions
           .map((s) => {
-            const cacheTxt =
-              s.cachedTokens > 0
+            const cacheTxt = s.compacted
+              ? '已压缩 · 下轮刷新'
+              : s.cachedTokens > 0
                 ? s.cacheStatus === 'expired'
                   ? `Cache ${fmtK(s.cachedTokens)} 过期`
                   : `Cache ${fmtK(s.cachedTokens)} · ${s.cacheRemainingSec}s`
                 : '无缓存';
+            const tokTxt = s.compacted
+              ? s.preCompactTokens > 0
+                ? `原 ${fmtK(s.preCompactTokens)}`
+                : '已压缩'
+              : `${fmtK(s.totalInputTokens)} / ${fmtK(s.effectiveHardThreshold)}`;
             const cardCls = [
               'card',
               s.cacheAlertActive ? 'cache-warn' : '',
@@ -388,8 +396,16 @@ function mountAgyFoldTopbar(config) {
             ]
               .filter(Boolean)
               .join(' ');
-            const primaryCls = s.cacheAlertActive ? 'btn btn-warn' : 'btn btn-primary';
-            const primaryLabel = s.cacheAlertActive ? '趁缓存立即压缩' : '排队压缩';
+            const primaryCls = s.compacted
+              ? 'btn'
+              : s.cacheAlertActive
+                ? 'btn btn-warn'
+                : 'btn btn-primary';
+            const primaryLabel = s.compacted
+              ? '已压缩'
+              : s.cacheAlertActive
+                ? '趁缓存立即压缩'
+                : '排队压缩';
             const queueHtml = (s.queue || [])
               .map(
                 (q, idx) =>
@@ -401,17 +417,17 @@ function mountAgyFoldTopbar(config) {
               <div class="${cardCls}">
                 <div class="card-head">
                   <span class="card-title" title="${esc(s.conversationId)}">${esc(s.title || s.shortId)}</span>
-                  <span class="tag ${esc(s.state)}">${esc(s.state)}</span>
+                  <span class="tag ${esc(s.compacted ? 'IDLE' : s.state)}">${esc(s.compacted ? '已压缩' : s.state)}</span>
                 </div>
                 <div class="meter">
                   <div class="meter-fill ${esc(s.thresholdLevel)}" style="width:${Math.max(0, Math.min(100, s.usagePct))}%"></div>
                 </div>
                 <div class="meta mono">
-                  <span>${fmtK(s.totalInputTokens)} / ${fmtK(s.effectiveHardThreshold)}</span>
+                  <span>${tokTxt}</span>
                   <span>${cacheTxt}</span>
                 </div>
                 <div class="actions">
-                  <button class="${primaryCls}" type="button" data-enqueue="${esc(s.conversationId)}" data-source="${s.cacheAlertActive ? 'cache' : 'manual'}" ${st.busy ? 'disabled' : ''}>${primaryLabel}</button>
+                  <button class="${primaryCls}" type="button" data-enqueue="${esc(s.conversationId)}" data-source="${s.cacheAlertActive ? 'cache' : 'manual'}" ${st.busy || s.compacted ? 'disabled' : ''}>${primaryLabel}</button>
                   <button class="btn" type="button" data-copy="${esc(s.lastCompactCommand || '/compact')}" title="复制 /compact 指令">复制</button>
                   ${
                     s.state === 'COMPACTING' || s.backoffActive

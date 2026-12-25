@@ -207,6 +207,7 @@ test('detected manual CHECKPOINT records before/after tokens in audit history', 
   manager.ingestTranscriptUpdate(
     id,
     {
+      isPostCheckpoint: true,
       checkpoint: {
         stepIndex: 11,
         timestampMs: 1_700_000_010_000,
@@ -217,11 +218,17 @@ test('detected manual CHECKPOINT records before/after tokens in audit history', 
     { isInitialSeed: false }
   );
   assert.equal(history.length, 0);
+  const midSnap = manager.getSnapshot().sessions[0];
+  assert.equal(midSnap.compacted, true);
+  assert.equal(midSnap.thresholdLevel, 'ok');
+  assert.equal(midSnap.usagePct, 0);
+  assert.equal(midSnap.preCompactTokens, 210000);
 
   // Next PLANNER_RESPONSE carries true post-compaction token count
   manager.ingestTranscriptUpdate(
     id,
     {
+      isPostCheckpoint: false,
       usage: { totalInputTokens: 52500, uncachedInputTokens: 2500, cachedTokens: 50000, stepIndex: 12, type: 'PLANNER_RESPONSE' },
     },
     { isInitialSeed: false }
@@ -231,4 +238,5 @@ test('detected manual CHECKPOINT records before/after tokens in audit history', 
   assert.equal(history[0].beforeTokens, 210000);
   assert.equal(history[0].afterTokens, 52500);
   assert.equal(history[0].savedRatio, 75);
+  assert.equal(manager.getSnapshot().sessions[0].compacted, false);
 });

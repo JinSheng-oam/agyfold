@@ -213,6 +213,7 @@ export function parseTranscriptTail(text, { truncated = false } = {}) {
 
   let latestUsage = null;
   let latestCheckpoint = null;
+  let latestPlannerStep = -1;
   let lastTimestampMs = 0;
   let lastStepIndex = -1;
   let lastPlannerHasToolCalls = null;
@@ -254,8 +255,13 @@ export function parseTranscriptTail(text, { truncated = false } = {}) {
       lastEntryType = type;
     }
 
-    if (lastPlannerHasToolCalls === null && type === 'PLANNER_RESPONSE') {
-      lastPlannerHasToolCalls = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
+    if (type === 'PLANNER_RESPONSE') {
+      if (Number.isFinite(stepIdx) && stepIdx > latestPlannerStep) {
+        latestPlannerStep = stepIdx;
+      }
+      if (lastPlannerHasToolCalls === null) {
+        lastPlannerHasToolCalls = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
+      }
     }
 
     if (!latestCheckpoint && type === 'CHECKPOINT') {
@@ -282,9 +288,16 @@ export function parseTranscriptTail(text, { truncated = false } = {}) {
     return null;
   }
 
+  const isPostCheckpoint = Boolean(
+    latestCheckpoint &&
+      latestCheckpoint.stepIndex >= 0 &&
+      latestCheckpoint.stepIndex > latestPlannerStep
+  );
+
   return {
     usage: latestUsage,
     checkpoint: latestCheckpoint,
+    isPostCheckpoint,
     lastTimestampMs,
     lastStepIndex,
     lastEntryType,

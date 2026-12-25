@@ -94,7 +94,35 @@ test('parseTranscriptTail skips truncated head line and corrupted tail line whil
   assert.equal(snap.usage.totalInputTokens, 43000);
   assert.equal(snap.usage.stepIndex, 11);
   assert.equal(snap.checkpoint.stepIndex, 10);
+  assert.equal(snap.isPostCheckpoint, false);
   assert.equal(snap.lastPlannerHasToolCalls, true);
+});
+
+test('parseTranscriptTail sets isPostCheckpoint when CHECKPOINT is newer than last PLANNER_RESPONSE', () => {
+  const text = [
+    JSON.stringify({
+      step_index: 209,
+      type: 'PLANNER_RESPONSE',
+      input_tokens: 2381,
+      cache_read_tokens: 271844,
+    }),
+    JSON.stringify({
+      step_index: 210,
+      type: 'USER_INPUT',
+      content: '/compact',
+    }),
+    JSON.stringify({
+      step_index: 211,
+      type: 'CHECKPOINT',
+      input_tokens: 3729,
+      cache_read_tokens: 272176,
+      output_tokens: 5168,
+    }),
+  ].join('\n');
+
+  const snap = parseTranscriptTail(text, { truncated: false });
+  assert.equal(snap.isPostCheckpoint, true);
+  assert.equal(snap.checkpoint.stepIndex, 211);
 });
 
 test('readTranscriptSnapshot handles files larger than 256KB tail slice without reading full contents into parser', () => {

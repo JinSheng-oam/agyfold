@@ -195,6 +195,7 @@
 
       const badges = el('div', 'card-badges');
       if (s.product === 'cli') badges.append(el('span', 'pill', 'CLI'));
+      if (s.compacted) badges.append(el('span', 'pill IDLE', '已压缩'));
       if (s.backoffActive) badges.append(el('span', 'pill warn', `熔断 #${s.backoffLevel}`));
       badges.append(el('span', `pill ${s.state}`, s.state));
       head.append(titleWrap, badges);
@@ -211,26 +212,34 @@
       track.append(fill, softTick);
 
       const meta = el('div', 'meter-meta');
-      const tokSpan = el(
-        'span',
-        'meter-tokens mono',
-        `${fmtK(s.totalInputTokens)} / ${fmtK(s.effectiveHardThreshold)}`
-      );
-      meta.append(tokSpan);
-
-      if (s.cachedTokens > 0) {
-        const cls = s.cacheAlertActive
-          ? 'pill warn'
-          : s.cacheStatus === 'expired'
-            ? 'pill expired'
-            : 'pill';
-        const txt =
-          s.cacheStatus === 'expired'
-            ? `Cache ${fmtK(s.cachedTokens)} 已过期`
-            : `Cache ${fmtK(s.cachedTokens)} · ${s.cacheRemainingSec}s`;
-        meta.append(el('span', cls, txt));
+      if (s.compacted) {
+        const preText = s.preCompactTokens > 0 ? `原 ${fmtK(s.preCompactTokens)} · ` : '';
+        meta.append(
+          el('span', 'meter-tokens mono', `${preText}下轮刷新`),
+          el('span', 'pill IDLE', '已压缩')
+        );
       } else {
-        meta.append(el('span', 'mono', '无缓存'));
+        const tokSpan = el(
+          'span',
+          'meter-tokens mono',
+          `${fmtK(s.totalInputTokens)} / ${fmtK(s.effectiveHardThreshold)}`
+        );
+        meta.append(tokSpan);
+
+        if (s.cachedTokens > 0) {
+          const cls = s.cacheAlertActive
+            ? 'pill warn'
+            : s.cacheStatus === 'expired'
+              ? 'pill expired'
+              : 'pill';
+          const txt =
+            s.cacheStatus === 'expired'
+              ? `Cache ${fmtK(s.cachedTokens)} 已过期`
+              : `Cache ${fmtK(s.cachedTokens)} · ${s.cacheRemainingSec}s`;
+          meta.append(el('span', cls, txt));
+        } else {
+          meta.append(el('span', 'mono', '无缓存'));
+        }
       }
       meter.append(track, meta);
       card.append(meter);
@@ -240,11 +249,11 @@
       const isBusy = state.busyIds.has(s.conversationId);
       const primaryBtn = el(
         'button',
-        `btn btn-sm grow ${s.cacheAlertActive ? 'btn-warn' : 'btn-primary'}`,
-        s.cacheAlertActive ? '趁缓存立即压缩' : '排队压缩'
+        `btn btn-sm grow ${s.compacted ? '' : s.cacheAlertActive ? 'btn-warn' : 'btn-primary'}`,
+        s.compacted ? '已压缩（待新回合）' : s.cacheAlertActive ? '趁缓存立即压缩' : '排队压缩'
       );
       primaryBtn.type = 'button';
-      primaryBtn.disabled = isBusy;
+      primaryBtn.disabled = isBusy || Boolean(s.compacted);
       primaryBtn.onclick = async () => {
         const focus = (state.focusDrafts.get(s.conversationId) || '').trim();
         await enqueueSession(s.conversationId, focus, s.cacheAlertActive ? 'cache' : 'manual');
