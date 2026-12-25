@@ -88,13 +88,30 @@
     }
   }
 
+  function isInsideSidecarHost() {
+    return typeof window !== 'undefined' && typeof window.sidecar?.fetch === 'function';
+  }
+
+  async function sidecarFetch(path, init) {
+    if (isInsideSidecarHost()) {
+      return window.sidecar.fetch(path, init);
+    }
+    return window.fetch(path, init);
+  }
+
   async function api(method, path, body) {
-    const res = await fetch(path, {
+    const res = await sidecarFetch(path, {
       method,
       headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
-    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+    const text = typeof res.text === 'function' ? await res.text() : '';
+    let data;
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { ok: false, error: `HTTP ${res.status}` };
+    }
     if (!res.ok || data.ok === false) {
       throw new Error(data.error || `请求失败 (${res.status})`);
     }
@@ -622,8 +639,12 @@
       els.sessionList.textContent = '';
       els.sessionList.append(el('div', 'empty-state', '无法连接本地 Sidecar（127.0.0.1:47890）'));
     }
-    // Note: when running inside sidecar_sdk without /api/events route, connectSse gracefully retries / falls back to polling
-    connectSse();
+    if (isInsideSidecarHost()) {
+      // sidecar_sdk proxies API routes via window.sidecar.fetch without SSE
+      startPollingFallback();
+    } else {
+      connectSse();
+    }
   }
 
   boot();

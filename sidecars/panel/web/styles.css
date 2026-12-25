@@ -789,3 +789,7 @@ body {
   border-radius: var(--radius);
   background: var(--surface-subtle);
 }
+
+[hidden] {
+  display: none !important;
+}
