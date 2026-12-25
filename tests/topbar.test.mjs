@@ -4,6 +4,7 @@ import { normalizeConfig } from '../sidecars/panel/lib/config.mjs';
 import {
   isAllowedBridgeOrigin,
   isLoopbackBridgeHost,
+  isMainPageTarget,
   normalizeTopbarPayload,
   verifyBridgeToken,
 } from '../sidecars/panel/lib/topbar.mjs';
@@ -20,6 +21,74 @@ test('topbar bridge validates loopback hosts, origins, and tokens with constant-
   assert.equal(verifyBridgeToken('secret-token-1', 'secret-token-1'), true);
   assert.equal(verifyBridgeToken('secret-token-2', 'secret-token-1'), false);
   assert.equal(verifyBridgeToken('', 'secret-token-1'), false);
+});
+
+test('isMainPageTarget excludes data URLs, devtools, child frames, and extension views', () => {
+  // Valid IDE workbench
+  assert.equal(
+    isMainPageTarget({
+      type: 'page',
+      url: 'vscode-file://vscode-app/out/vs/code/electron-sandbox/workbench/workbench.html',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/1',
+    }),
+    true
+  );
+  // Valid loopback https
+  assert.equal(
+    isMainPageTarget({
+      type: 'page',
+      url: 'https://127.0.0.1:4400/',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/2',
+    }),
+    true
+  );
+  // Valid loopback http with Antigravity title
+  assert.equal(
+    isMainPageTarget({
+      type: 'page',
+      title: 'Antigravity',
+      url: 'http://127.0.0.1:4400/',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/3',
+    }),
+    true
+  );
+  // Hidden Electron splash/blank data:text/html -> rejected
+  assert.equal(
+    isMainPageTarget({
+      type: 'page',
+      title: 'Antigravity',
+      url: 'data:text/html,<html></html>',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/4',
+    }),
+    false
+  );
+  // Child frame / extension view -> rejected
+  assert.equal(
+    isMainPageTarget({
+      type: 'page',
+      url: 'https://127.0.0.1:4400/?extensionView=sidebar',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/5',
+    }),
+    false
+  );
+  assert.equal(
+    isMainPageTarget({
+      type: 'page',
+      parentId: 'root',
+      url: 'https://127.0.0.1:4400/',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/6',
+    }),
+    false
+  );
+  // Non-loopback wsUrl -> rejected
+  assert.equal(
+    isMainPageTarget({
+      type: 'page',
+      url: 'https://127.0.0.1:4400/',
+      webSocketDebuggerUrl: 'ws://evil.example:9222/devtools/page/7',
+    }),
+    false
+  );
 });
 
 test('normalizeTopbarPayload shapes sessions and config cleanly', () => {
@@ -45,8 +114,6 @@ test('normalizeTopbarPayload shapes sessions and config cleanly', () => {
     },
     { port: 51234, token: 'abc' }
   );
-  assert.equal(payload.topbarMode, 'custom');
-  assert.equal(payload.topbarOffsetX, 48);
   assert.equal(payload.bridgePort, 51234);
   assert.equal(payload.sessions.length, 1);
   assert.equal(payload.sessions[0].queue.length, 1);

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
@@ -92,7 +93,9 @@ export function createAgyFoldRuntime({
   enableWatcher = true,
   enableNotifications = true,
   enableTicker = true,
+  isStandalone = false,
 } = {}) {
+  const bootId = randomUUID();
   const initialConfig = loadConfig(configPath);
   const initialHistory = loadHistory(configDir);
 
@@ -168,7 +171,7 @@ export function createAgyFoldRuntime({
       tickTimer.unref?.();
     }
     if (enableWatcher && manager.getConfig().showTopbar) {
-      startTopbarLoop(() => manager.getSnapshot(), dispatchApi);
+      startTopbarLoop(() => manager.getSnapshot(), dispatchApi, { forceFirst: true });
     }
   }
 
@@ -206,7 +209,28 @@ export function createAgyFoldRuntime({
       }
 
       if (pathname === '/api/state' && method === 'GET') {
-        return jsonPayload(manager.getSnapshot());
+        return jsonPayload({ ...manager.getSnapshot(), bootId });
+      }
+
+      if (pathname === '/api/reload' && method === 'POST') {
+        if (isStandalone) {
+          return jsonPayload({
+            ok: true,
+            restarting: false,
+            previousBootId: bootId,
+            reason: 'standalone',
+          });
+        }
+        const timer = setTimeout(() => {
+          stopBackground();
+          process.exit(0);
+        }, 150);
+        timer.unref?.();
+        return jsonPayload({
+          ok: true,
+          restarting: true,
+          previousBootId: bootId,
+        });
       }
 
       if (pathname === '/api/refresh' && method === 'POST') {
@@ -484,6 +508,7 @@ const ROUTES = [
   { path: '/api/history/clear', method: 'POST' },
   { path: '/api/topbar', method: 'POST' },
   { path: '/api/topbar-position', method: 'POST' },
+  { path: '/api/reload', method: 'POST' },
 ];
 
 async function startLoopbackControlServer(runtime, preferredPort) {
@@ -549,7 +574,7 @@ async function startWithSidecarSdk() {
 }
 
 async function startStandalone() {
-  const runtime = createAgyFoldRuntime();
+  const runtime = createAgyFoldRuntime({ isStandalone: true });
   runtime.startBackground();
   const { server, port } = await startLoopbackControlServer(
     runtime,

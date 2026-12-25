@@ -8,11 +8,17 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = join(HERE, '..', 'web');
 const HOST_ELEMENT_ID = 'agyfold-topbar-pill';
-const AGYPULL_PILL_ID = 'agypull-topbar-pill';
-const USAGE_MONITOR_CAPSULE_ID = 'ag-usage-monitor-capsule';
+const PORTAL_ELEMENT_ID = 'agyfold-topbar-portal';
 const MAX_BRIDGE_BODY_BYTES = 64 * 1024;
 const TOPBAR_POLL_INTERVAL_MS = 3_000;
 const MAX_POPOVER_SESSIONS = 20;
+const TARGET_BACKOFF_BASE_MS = 5_000;
+const TARGET_BACKOFF_MAX_MS = 60_000;
+
+const LOOPBACK_WS_RE = /^ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\//i;
+const LOOPBACK_HTTPS_RE = /^https:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i;
+const LOOPBACK_HTTP_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)(?:\/|$)/i;
+const APP_TITLE_RE = /(?:\bantigravity\b|\[SSH:\s*[^\]\r\n]+\])/i;
 
 function readWidgetAsset(filename) {
   return readFileSync(join(WEB_DIR, filename), 'utf8');
@@ -60,6 +66,26 @@ export function discoverDevToolsPort() {
   return null;
 }
 
+/**
+ * Strict CDP main-window target filter: excludes devtools://, hidden data:text/html
+ * blank/splash pages, child frames, and extension iframe views.
+ */
+export function isMainPageTarget(target, localHubPorts = null) {
+  if (!target || target.type !== 'page') return false;
+  const url = String(target.url || '').trim();
+  const wsUrl = String(target.webSocketDebuggerUrl || '').trim();
+  if (!LOOPBACK_WS_RE.test(wsUrl)) return false;
+  if (/^vscode-file:\/\/.*workbench/i.test(url)) return true;
+  if (target.parentId || /[?&]extension(?:View|Variant)=/i.test(url)) return false;
+  if (LOOPBACK_HTTPS_RE.test(url)) return true;
+  const httpMatch = LOOPBACK_HTTP_RE.exec(url);
+  if (!httpMatch) return false;
+  const port = Number(httpMatch[1] || 0);
+  return Boolean(
+    (port > 0 && localHubPorts?.has(port)) || APP_TITLE_RE.test(String(target.title || ''))
+  );
+}
+
 async function listPageTargets(port, timeoutMs = 2000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -70,14 +96,7 @@ async function listPageTargets(port, timeoutMs = 2000) {
     if (!res.ok) return [];
     const list = await res.json();
     if (!Array.isArray(list)) return [];
-    return list.filter(
-      (t) =>
-        t &&
-        t.type === 'page' &&
-        typeof t.webSocketDebuggerUrl === 'string' &&
-        t.webSocketDebuggerUrl.startsWith(`ws://127.0.0.1:${port}/`) &&
-        !/^devtools:\/\//i.test(String(t.url || ''))
-    );
+    return list.filter((t) => isMainPageTarget(t));
   } catch {
     return [];
   } finally {
@@ -319,15 +338,13 @@ export function stopBridgeServer() {
 }
 
 // ---------------------------------------------------------------------------
-// In-page Shadow DOM capsule + compact interactive dropdown popover
+// In-page dual Shadow DOM capsule (flow-docked) + portal popover
 // ---------------------------------------------------------------------------
 
 export function normalizeTopbarPayload(snapshot, bridge = {}) {
   const sessions = Array.isArray(snapshot?.sessions) ? snapshot.sessions : [];
   const cfg = snapshot?.config || {};
   return {
-    topbarMode: String(cfg.topbarMode || 'auto-left'),
-    topbarOffsetX: Number(cfg.topbarOffsetX || 0),
     softThreshold: Number(cfg.softThreshold || 180000),
     hardThreshold: Number(cfg.hardThreshold || 220000),
     bridgePort: Number(bridge?.port || 0),
@@ -375,6 +392,27 @@ function getWidgetAssets() {
   return { cssText, jsSource, widgetHash };
 }
 
+function buildProbeExpression() {
+  return `(() => {
+    const host = document.getElementById(${JSON.stringify(HOST_ELEMENT_ID)});
+    if (!host || typeof host.__agyfoldProbe !== 'function') {
+      return { alive: false };
+    }
+    return host.__agyfoldProbe();
+  })()`;
+}
+
+function buildRebindAndSyncExpression(normalizedPayload) {
+  return `(() => {
+    const host = document.getElementById(${JSON.stringify(HOST_ELEMENT_ID)});
+    if (!host || typeof host.__agyfoldUpdateBridge !== 'function' || typeof host.__agyfoldSync !== 'function') {
+      return { needMount: true };
+    }
+    host.__agyfoldUpdateBridge({ port: ${JSON.stringify(normalizedPayload.bridgePort)}, token: ${JSON.stringify(normalizedPayload.bridgeToken)} });
+    return host.__agyfoldSync(${JSON.stringify(normalizedPayload)});
+  })()`;
+}
+
 function buildIncrementalSyncExpression(normalizedPayload, widgetHash) {
   return `(() => {
     const host = document.getElementById(${JSON.stringify(HOST_ELEMENT_ID)});
@@ -385,18 +423,10 @@ function buildIncrementalSyncExpression(normalizedPayload, widgetHash) {
   })()`;
 }
 
-function buildAliveCheckExpression(widgetHash) {
-  return `(() => {
-    const host = document.getElementById(${JSON.stringify(HOST_ELEMENT_ID)});
-    return { alive: Boolean(host && typeof host.__agyfoldSync === 'function' && host.dataset.widgetHash === ${JSON.stringify(widgetHash)}) };
-  })()`;
-}
-
 function buildFullMountExpression(normalizedPayload, assets) {
   const configJson = JSON.stringify({
     hostId: HOST_ELEMENT_ID,
-    agypullId: AGYPULL_PILL_ID,
-    usageMonitorId: USAGE_MONITOR_CAPSULE_ID,
+    portalId: PORTAL_ELEMENT_ID,
     widgetHash: assets.widgetHash,
     cssText: assets.cssText,
     payload: normalizedPayload,
@@ -409,18 +439,39 @@ return mountAgyFoldTopbar(${configJson});
 
 function buildUnmountExpression() {
   return `(() => {
-    const el = document.getElementById(${JSON.stringify(HOST_ELEMENT_ID)});
-    if (el) {
-      try { el.__agyfoldCleanup?.(); } catch {}
-      el.remove();
+    const host = document.getElementById(${JSON.stringify(HOST_ELEMENT_ID)});
+    if (host) {
+      try { host.__agyfoldCleanup?.(); } catch {}
+      host.remove();
     }
-    return { removed: Boolean(el) };
+    const portal = document.getElementById(${JSON.stringify(PORTAL_ELEMENT_ID)});
+    if (portal) portal.remove();
+    return { removed: Boolean(host || portal) };
   })()`;
 }
 
 let syncTimer = null;
 let cachedSnapshot = { sessions: [], config: {} };
 let lastPayloadFingerprint = '';
+const targetBackoff = new Map();
+
+function canAttemptTarget(targetId, force) {
+  if (force) return true;
+  const entry = targetBackoff.get(targetId);
+  if (!entry) return true;
+  return Date.now() >= entry.nextAt;
+}
+
+function recordTargetSuccess(targetId) {
+  targetBackoff.delete(targetId);
+}
+
+function recordTargetFailure(targetId) {
+  const prev = targetBackoff.get(targetId);
+  const failures = (prev?.failures || 0) + 1;
+  const delay = Math.min(TARGET_BACKOFF_MAX_MS, TARGET_BACKOFF_BASE_MS * Math.pow(2, failures - 1));
+  targetBackoff.set(targetId, { failures, nextAt: Date.now() + delay });
+}
 
 export async function syncTopbarNow({ enabled, snapshot, dispatchFn, force = false } = {}) {
   if (snapshot) cachedSnapshot = snapshot;
@@ -441,6 +492,7 @@ export async function syncTopbarNow({ enabled, snapshot, dispatchFn, force = fal
 
   if (!enabled) {
     lastPayloadFingerprint = '';
+    targetBackoff.clear();
     const unmountExpr = buildUnmountExpression();
     let successCount = 0;
     for (const target of targets) {
@@ -448,7 +500,7 @@ export async function syncTopbarNow({ enabled, snapshot, dispatchFn, force = fal
         await cdpEvaluate(target.webSocketDebuggerUrl, unmountExpr);
         successCount++;
       } catch {
-        // ignore
+        // ignore closed/reloading targets
       }
     }
     return { ok: successCount > 0, available: true, mountedTargets: successCount };
@@ -461,30 +513,48 @@ export async function syncTopbarNow({ enabled, snapshot, dispatchFn, force = fal
   const unchanged = !force && fingerprint === lastPayloadFingerprint;
 
   let fullMountExpr = '';
-  const incExpr = unchanged
-    ? buildAliveCheckExpression(assets.widgetHash)
-    : buildIncrementalSyncExpression(normalized, assets.widgetHash);
+  const probeExpr = buildProbeExpression();
 
   let successCount = 0;
   for (const target of targets) {
+    const tid = target.id || target.webSocketDebuggerUrl;
+    if (!canAttemptTarget(tid, force)) continue;
     try {
-      const res = await cdpEvaluate(target.webSocketDebuggerUrl, incExpr);
-      const val = res?.result?.value;
-      if (unchanged && val?.alive) {
-        successCount++;
-        continue;
+      const probeRes = await cdpEvaluate(target.webSocketDebuggerUrl, probeExpr);
+      const probe = probeRes?.result?.value;
+
+      if (!force && probe?.alive && probe.widgetHash === assets.widgetHash) {
+        if (probe.bridgePort !== bridge.port || !probe.hasToken) {
+          // Hot rebind bridge credentials without tearing down DOM
+          await cdpEvaluate(target.webSocketDebuggerUrl, buildRebindAndSyncExpression(normalized));
+          recordTargetSuccess(tid);
+          successCount++;
+          continue;
+        }
+        if (unchanged) {
+          recordTargetSuccess(tid);
+          successCount++;
+          continue;
+        }
+        const incRes = await cdpEvaluate(
+          target.webSocketDebuggerUrl,
+          buildIncrementalSyncExpression(normalized, assets.widgetHash)
+        );
+        if (incRes?.result?.value?.synced) {
+          recordTargetSuccess(tid);
+          successCount++;
+          continue;
+        }
       }
-      if (!unchanged && val?.synced) {
-        successCount++;
-        continue;
-      }
+
       if (!fullMountExpr) {
         fullMountExpr = buildFullMountExpression(normalized, assets);
       }
       await cdpEvaluate(target.webSocketDebuggerUrl, fullMountExpr);
+      recordTargetSuccess(tid);
       successCount++;
     } catch {
-      // ignore closed/reloading targets
+      recordTargetFailure(tid);
     }
   }
 
@@ -499,13 +569,16 @@ export async function syncTopbarNow({ enabled, snapshot, dispatchFn, force = fal
   };
 }
 
-export function startTopbarLoop(getSnapshotFn, dispatchFn) {
+export function startTopbarLoop(getSnapshotFn, dispatchFn, { forceFirst = false } = {}) {
   stopTopbarLoop();
   if (dispatchFn) bridgeDispatchFn = dispatchFn;
+  let pendingForce = Boolean(forceFirst);
   const run = async () => {
+    const force = pendingForce;
+    pendingForce = false;
     try {
       const snapshot = await getSnapshotFn();
-      await syncTopbarNow({ enabled: true, snapshot, dispatchFn: bridgeDispatchFn });
+      await syncTopbarNow({ enabled: true, snapshot, dispatchFn: bridgeDispatchFn, force });
     } catch {
       // ignore transient errors
     }

@@ -50,6 +50,34 @@ test('isAllowedRequest blocks cross-site and non-loopback hosts', () => {
   );
 });
 
+test('bootId is exposed on /api/state and /api/reload skips exit in standalone mode', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agyfold-reload-'));
+  const runtime = createAgyFoldRuntime({
+    configDir: dir,
+    configPath: join(dir, 'config.json'),
+    enableWatcher: false,
+    enableNotifications: false,
+    enableTicker: false,
+    isStandalone: true,
+  });
+  try {
+    const stateOut = await runtime.dispatchApi('/api/state', 'GET', {}, null);
+    const stateData = JSON.parse(stateOut.body);
+    assert.equal(typeof stateData.bootId, 'string');
+    assert.ok(stateData.bootId.length >= 10);
+
+    const reloadOut = await runtime.dispatchApi('/api/reload', 'POST', {}, null);
+    const reloadData = JSON.parse(reloadOut.body);
+    assert.equal(reloadData.ok, true);
+    assert.equal(reloadData.restarting, false);
+    assert.equal(reloadData.previousBootId, stateData.bootId);
+    assert.equal(reloadData.reason, 'standalone');
+  } finally {
+    runtime.stopBackground();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('full enqueue -> post inject -> concurrent pre wait -> release flow works over HTTP', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agyfold-srv-'));
   const runtime = createAgyFoldRuntime({

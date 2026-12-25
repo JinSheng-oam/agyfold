@@ -1,16 +1,69 @@
 // Injected into the Antigravity renderer window via CDP.
-// Wrapped in a single function so it can be syntax-checked with `node --check`
-// and invoked cleanly by `sidecars/panel/lib/topbar.mjs`.
+// Dual Shadow DOM design:
+//   1. capsuleHost -> flow-docked inside the native titlebar flex group (zero-lag following)
+//   2. portalHost  -> mounted on document.body (no clipping under titlebar/sidebar stacking contexts)
 function mountAgyFoldTopbar(config) {
-  const ID = config.hostId;
-  const AGYPULL_ID = config.agypullId;
-  const UM_ID = config.usageMonitorId;
+  const HOST_ID = config.hostId;
+  const PORTAL_ID = config.portalId || `${HOST_ID}-portal`;
   const CSS_TEXT = config.cssText;
-  const initialPayload = config.payload;
+  const WIDGET_HASH = String(config.widgetHash || '');
+  const initialPayload = config.payload || {};
 
+  const RIGHT_SIDEBAR_SELECTORS = [
+    '[data-testid="side-panel-sash"]',
+    '[data-testid="aux-pane-sash"]',
+    '[data-testid="builtin-browser-pane"]',
+    '[data-testid="wcv-browser-proxy"]',
+    '.monaco-workbench .part.auxiliarybar',
+    '.monaco-workbench .part.sidebar.right',
+    '[data-testid="aux-pane"]',
+    '[data-testid="aux-sidebar"]',
+  ];
+
+  // Clean up any previous mount deterministically
+  const prevHost = document.getElementById(HOST_ID);
+  if (prevHost) {
+    try {
+      prevHost.__agyfoldCleanup?.();
+    } catch {
+      // ignore
+    }
+    prevHost.remove();
+  }
+  const prevPortal = document.getElementById(PORTAL_ID);
+  if (prevPortal) prevPortal.remove();
+
+  // Ordered, idempotent disposable scope
+  const cleanups = [];
+  let disposed = false;
+  const onDispose = (fn) => {
+    if (disposed) {
+      try { fn(); } catch { /* ignore */ }
+    } else {
+      cleanups.push(fn);
+    }
+  };
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    for (const fn of cleanups.splice(0)) {
+      try { fn(); } catch { /* ignore */ }
+    }
+  };
+
+  // Module-closure credentials (never exposed on `window`)
   let bridge = {
     port: Number(initialPayload.bridgePort || 0),
     token: String(initialPayload.bridgeToken || ''),
+  };
+
+  const st = {
+    open: false,
+    busy: false,
+    banner: null,
+    sessions: Array.isArray(initialPayload.sessions) ? initialPayload.sessions : [],
+    dockKind: 'fixed',
+    lastPopSig: '',
   };
 
   const esc = (s) =>
@@ -27,17 +80,6 @@ function mountAgyFoldTopbar(config) {
     return `${v}`;
   };
 
-  const detectDark = () => {
-    try {
-      const bg = getComputedStyle(document.body).backgroundColor || '';
-      const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-      if (m) return 0.299 * +m[1] + 0.587 * +m[2] + 0.114 * +m[3] < 140;
-    } catch {
-      // ignore
-    }
-    return Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-  };
-
   const api = async (path, method = 'GET', body) => {
     if (!bridge.port || !bridge.token) {
       throw new Error('桥接未就绪');
@@ -50,160 +92,222 @@ function mountAgyFoldTopbar(config) {
       },
       body: method === 'POST' ? JSON.stringify(body || {}) : undefined,
     });
-    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+    const text = typeof res.text === 'function' ? await res.text() : '';
+    let data;
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { ok: false, error: `HTTP ${res.status}` };
+    }
     if (!res.ok || data.ok === false) {
       throw new Error(data.error || `请求失败 (${res.status})`);
     }
     return data;
   };
 
-  const existing = document.getElementById(ID);
-  if (existing) {
+  // --- Host theme sampling (native CSS variables + body luminance fallback) ---
+  const parseLuminance = (colorStr) => {
+    const m = String(colorStr || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+    if (!m) return null;
+    return 0.299 * +m[1] + 0.587 * +m[2] + 0.114 * +m[3];
+  };
+
+  const sampleIsDark = () => {
     try {
-      existing.__agyfoldCleanup?.();
+      const rootStyle = getComputedStyle(document.documentElement);
+      const scheme = (rootStyle.colorScheme || '').toLowerCase();
+      if (scheme === 'dark') return true;
+      if (scheme === 'light') return false;
+
+      const bgCandidates = [
+        rootStyle.getPropertyValue('--background').trim(),
+        rootStyle.getPropertyValue('--vscode-sideBar-background').trim(),
+        getComputedStyle(document.body).backgroundColor,
+      ];
+      for (const c of bgCandidates) {
+        const lum = parseLuminance(c);
+        if (lum !== null) return lum < 140;
+      }
+      const themeAttr = (
+        document.documentElement.getAttribute('data-theme') ||
+        document.body.getAttribute('data-theme') ||
+        document.body.className ||
+        ''
+      ).toLowerCase();
+      if (/\bdark\b/.test(themeAttr)) return true;
+      if (/\blight\b/.test(themeAttr)) return false;
     } catch {
       // ignore
     }
-    existing.remove();
-  }
-
-  const host = document.createElement('div');
-  host.id = ID;
-  host.setAttribute('aria-label', 'AgyFold');
-  if (config.widgetHash) host.dataset.widgetHash = String(config.widgetHash);
-  const root = host.attachShadow({ mode: 'open' });
-
-  const st = {
-    open: false,
-    busy: false,
-    banner: null,
-    sessions: initialPayload.sessions || [],
-    topbarMode: String(initialPayload.topbarMode || 'auto-left'),
-    topbarOffsetX: Number(initialPayload.topbarOffsetX || 0),
+    return Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
   };
+
+  // --- Dual Shadow DOM hosts ---
+  const capsuleHost = document.createElement('div');
+  capsuleHost.id = HOST_ID;
+  capsuleHost.setAttribute('data-ag-overlay-host', 'agyfold');
+  capsuleHost.setAttribute('aria-label', 'AgyFold');
+  if (WIDGET_HASH) capsuleHost.dataset.widgetHash = WIDGET_HASH;
+  const capsuleRoot = capsuleHost.attachShadow({ mode: 'open' });
+
+  const capsuleStyle = document.createElement('style');
+  capsuleStyle.textContent = CSS_TEXT;
+  const pillBtn = document.createElement('button');
+  pillBtn.type = 'button';
+  pillBtn.className = 'pill';
+  pillBtn.setAttribute('aria-haspopup', 'dialog');
+  capsuleRoot.append(capsuleStyle, pillBtn);
+
+  const portalHost = document.createElement('div');
+  portalHost.id = PORTAL_ID;
+  portalHost.setAttribute('data-ag-overlay-host', 'agyfold-portal');
+  portalHost.setAttribute('data-role', 'portal');
+  const portalRoot = portalHost.attachShadow({ mode: 'open' });
+
+  const portalStyle = document.createElement('style');
+  portalStyle.textContent = CSS_TEXT;
+  const popEl = document.createElement('div');
+  popEl.className = 'popover';
+  popEl.hidden = true;
+  portalRoot.append(portalStyle, popEl);
+
+  onDispose(() => {
+    capsuleHost.remove();
+    portalHost.remove();
+  });
 
   const syncTheme = () => {
-    host.dataset.theme = detectDark() ? 'dark' : 'light';
+    const theme = sampleIsDark() ? 'dark' : 'light';
+    capsuleHost.dataset.theme = theme;
+    portalHost.dataset.theme = theme;
   };
 
-  const getElRect = (id) => {
-    const el = document.getElementById(id);
-    if (!el) return null;
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.left > 60 && r.top < 80 ? r : null;
+  // --- Native titlebar Flow Dock discovery ---
+  const findIdeWorkbenchTitlebar = () => {
+    const workbench = document.querySelector('.monaco-workbench');
+    const partTitlebar = workbench?.querySelector('.part.titlebar');
+    if (!partTitlebar) return null;
+    const r = partTitlebar.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    const container =
+      partTitlebar.querySelector(':scope > .titlebar-container') ||
+      partTitlebar.querySelector('.titlebar-container');
+    const rightGroup =
+      container?.querySelector(':scope > .titlebar-right') ||
+      container?.querySelector('.titlebar-right');
+    if (!container || !rightGroup) return null;
+    return { kind: 'ide-titlebar', titlebar: container, targetContainer: rightGroup };
   };
 
-  const getPaneRightEdge = () => {
-    let edge = window.innerWidth - 180;
-    const sash = document.querySelector('[data-testid="aux-pane-sash"]');
-    if (sash) {
-      const sr = sash.getBoundingClientRect();
-      if (sr.left > 160 && sr.left < window.innerWidth - 40) {
-        edge = Math.min(edge, sr.left - 8);
-      }
-    }
-    const toggleBtn = document.querySelector('[data-testid="toggle-aux-sidebar"]');
-    if (toggleBtn) {
-      const tr = toggleBtn.getBoundingClientRect();
-      if (tr.width > 0 && tr.left > 80 && tr.top < 80) {
-        edge = Math.min(edge, tr.left - 6);
-      }
-    }
-    return edge;
+  const findDesktopTitlebar = () => {
+    const tb = document.querySelector('[class*="@container/titlebar"]');
+    if (!tb) return null;
+    const r = tb.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    const children = Array.from(tb.children).filter(
+      (el) => !el.hasAttribute?.('data-ag-overlay-host') && getComputedStyle(el).position !== 'fixed'
+    );
+    const explicitRight = tb.querySelector(':scope > div.shrink-0');
+    const rightGroup =
+      (explicitRight && !explicitRight.hasAttribute?.('data-ag-overlay-host') ? explicitRight : null) ||
+      children[children.length - 1] ||
+      null;
+    const targetContainer = rightGroup && rightGroup !== children[0] ? rightGroup : tb;
+    return { kind: 'flow', titlebar: tb, targetContainer };
   };
 
-  // Position to the left of AgyPull (if mounted), else Usage Monitor, else sidebar toggle
-  const getAnchorEdge = () => {
-    let edge = getPaneRightEdge();
-    const apRect = getElRect(AGYPULL_ID);
-    const umRect = getElRect(UM_ID);
-    if (apRect) edge = Math.min(edge, apRect.left - 6);
-    if (umRect) edge = Math.min(edge, umRect.left - 6);
-    return edge;
-  };
-
-  const positionPopover = () => {
-    const pop = root.querySelector('.popover');
-    if (!pop || pop.hidden) return;
-    const pillRect = host.getBoundingClientRect();
-    const popWidth = Math.min(320, window.innerWidth - 16);
-    const margin = 8;
-    const defaultLeft = pillRect.right - popWidth;
-    if (defaultLeft < margin) {
-      const shift = Math.min(window.innerWidth - margin - popWidth, margin) - pillRect.left;
-      pop.style.left = `${Math.round(shift)}px`;
-      pop.style.right = 'auto';
-    } else {
-      pop.style.left = 'auto';
-      pop.style.right = '0';
-    }
-  };
-
-  const positionPill = () => {
-    try {
-      const pill = root.querySelector('.pill');
-      const pillWidth = pill ? pill.getBoundingClientRect().width : 84;
-      const paneEdge = getPaneRightEdge();
-      const anchor = getAnchorEdge();
-
-      let left;
-      if (st.topbarMode === 'custom') {
-        const safeOffset = Math.max(0, Number(st.topbarOffsetX || 0));
-        left = anchor - pillWidth - safeOffset;
-      } else if (st.topbarMode === 'auto-right') {
-        left = paneEdge - pillWidth;
-      } else {
-        left = anchor - pillWidth;
-      }
-
-      const maxLeft = Math.max(8, window.innerWidth - pillWidth - 8);
-      left = Math.max(120, Math.min(maxLeft, Math.round(left)));
-      host.style.left = `${left}px`;
-      host.style.right = 'auto';
-
-      const refRect =
-        getElRect(AGYPULL_ID) ||
-        getElRect(UM_ID) ||
-        (() => {
-          const tb = document.querySelector('[data-testid="toggle-aux-sidebar"]');
-          if (!tb) return null;
-          const r = tb.getBoundingClientRect();
-          return r.height > 0 && r.top < 80 ? r : null;
-        })();
-      if (refRect) {
-        host.style.top = `${Math.max(1, Math.round(refRect.top + (refRect.height - 26) / 2))}px`;
-      }
-      positionPopover();
-    } catch {
-      // ignore transient layout errors
-    }
-  };
-
-  const setBanner = (text, type = 'info') => {
-    st.banner = text ? { text, type } : null;
-    renderPopover();
-    if (text) {
-      setTimeout(() => {
-        if (st.banner && st.banner.text === text) {
-          st.banner = null;
-          renderPopover();
+  let observedTitlebar = null;
+  const dockCapsule = () => {
+    const dockTarget = findIdeWorkbenchTitlebar() || findDesktopTitlebar();
+    if (dockTarget) {
+      const { kind, titlebar, targetContainer } = dockTarget;
+      if (capsuleHost.parentElement !== targetContainer) {
+        if (kind === 'ide-titlebar' || targetContainer !== titlebar) {
+          targetContainer.insertBefore(capsuleHost, targetContainer.firstChild || null);
+        } else {
+          targetContainer.appendChild(capsuleHost);
         }
-      }, 3200);
+      }
+      capsuleHost.setAttribute('data-dock', kind);
+      capsuleHost.style.top = '';
+      capsuleHost.style.right = '';
+      capsuleHost.style.left = '';
+      st.dockKind = kind;
+      observedTitlebar = titlebar;
+    } else {
+      if (capsuleHost.parentElement !== document.body) {
+        document.body.appendChild(capsuleHost);
+      }
+      capsuleHost.setAttribute('data-dock', 'fixed');
+      st.dockKind = 'fixed';
+      observedTitlebar = null;
+    }
+    if (portalHost.parentElement !== document.body) {
+      document.body.appendChild(portalHost);
     }
   };
 
-  const refreshState = async () => {
-    const data = await api('/api/state', 'GET');
-    st.sessions = data.sessions || [];
-    renderPill();
-    renderPopover();
+  const getRightSidebarLeftEdge = (vw) => {
+    let minLeft = 0;
+    for (const el of document.querySelectorAll(RIGHT_SIDEBAR_SELECTORS.join(', '))) {
+      const r = el.getBoundingClientRect();
+      const isSash = /^(?:side-panel|aux-pane)-sash$/.test(el.getAttribute('data-testid') || '');
+      const usable = isSash ? r.width > 0 || r.height > 0 : r.width >= 120 && r.height > 0;
+      if (usable && r.left > 24 && r.left < vw - 40 && (isSash || r.right >= vw - 24)) {
+        const edge = Math.floor(r.left);
+        if (minLeft === 0 || edge < minLeft) minLeft = edge;
+      }
+    }
+    return minLeft;
   };
 
-  const renderPill = () => {
-    const pill = root.querySelector('.pill');
-    if (!pill) return;
-    syncTheme();
+  const positionPortalPopover = () => {
+    if (!st.open || popEl.hidden) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const cr = capsuleHost.getBoundingClientRect();
+    const rightEdge = getRightSidebarLeftEdge(vw);
+    const maxRight = rightEdge > 0 ? Math.min(vw - 8, rightEdge - 8) : vw - 8;
+    const popW = Math.min(320, Math.max(220, maxRight - 8));
+    const top = Math.max(8, Math.min(vh - 120, Math.round(cr.bottom + 6)));
+    let left = Math.round(cr.right - popW);
+    left = Math.max(8, Math.min(maxRight - popW, left));
 
+    const sig = `${left},${top},${popW},${vh}`;
+    if (sig === st.lastPopSig) return;
+    st.lastPopSig = sig;
+    popEl.style.width = `${popW}px`;
+    popEl.style.top = `${top}px`;
+    popEl.style.left = `${left}px`;
+  };
+
+  // --- rAF-batched targeted layout observer ---
+  let rafId = 0;
+  let lastClosedSyncMs = 0;
+  const runLayoutSync = () => {
+    rafId = 0;
+    if (disposed) return;
+    const now = performance.now();
+    if (!st.open && now - lastClosedSyncMs < 250) return;
+    lastClosedSyncMs = now;
+    syncTheme();
+    dockCapsule();
+    if (st.open) positionPortalPopover();
+  };
+  const scheduleLayoutSync = () => {
+    if (disposed || rafId) return;
+    rafId = requestAnimationFrame(runLayoutSync);
+  };
+  onDispose(() => {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  });
+
+  // --- Rendering ---
+  const renderPill = () => {
+    syncTheme();
     const primary = st.sessions[0];
     const hasCompact = st.sessions.some((s) => s.state === 'COMPACTING');
     const cacheWarn = st.sessions.find((s) => s.cacheAlertActive);
@@ -235,15 +339,33 @@ function mountAgyFoldTopbar(config) {
       extra += `<span class="sep">|</span><span class="badge warn">队 ${totalQueued}</span>`;
     }
 
-    pill.className = st.open ? `${pillCls} active` : pillCls;
-    pill.innerHTML = `<span class="${dotCls}"></span><span>Fold</span>${extra}`;
-    positionPill();
+    pillBtn.className = st.open ? `${pillCls} active` : pillCls;
+    pillBtn.setAttribute('aria-expanded', String(st.open));
+    pillBtn.innerHTML = `<span class="${dotCls}"></span><span>Fold</span>${extra}`;
+    if (st.open) {
+      st.lastPopSig = '';
+      positionPortalPopover();
+    }
+  };
+
+  let bannerTimer = null;
+  onDispose(() => clearTimeout(bannerTimer));
+  const setBanner = (text, type = 'info') => {
+    clearTimeout(bannerTimer);
+    st.banner = text ? { text, type } : null;
+    renderPopover();
+    if (text) {
+      bannerTimer = setTimeout(() => {
+        if (st.banner && st.banner.text === text) {
+          st.banner = null;
+          renderPopover();
+        }
+      }, 3200);
+    }
   };
 
   const renderPopover = () => {
-    const pop = root.querySelector('.popover');
-    if (!pop) return;
-    pop.hidden = !st.open;
+    popEl.hidden = !st.open;
     if (!st.open) return;
 
     const bannerHtml = st.banner
@@ -304,7 +426,7 @@ function mountAgyFoldTopbar(config) {
           .join('')
       : '<div class="empty">暂无活跃会话</div>';
 
-    pop.innerHTML = `
+    popEl.innerHTML = `
       <div class="pop-head">
         <span class="pop-title">AgyFold</span>
         <div class="pop-actions">
@@ -316,103 +438,61 @@ function mountAgyFoldTopbar(config) {
       </div>
       ${bannerHtml}
       <div class="pop-body">${cardsHtml}</div>
-      <div class="pop-foot">
-        <span>拖动胶囊可调整位置</span>
-        <span>双击复位</span>
-      </div>
     `;
-    positionPopover();
+    st.lastPopSig = '';
+    positionPortalPopover();
   };
 
-  const styleEl = document.createElement('style');
-  styleEl.textContent = CSS_TEXT;
-  const pillBtn = document.createElement('button');
-  pillBtn.type = 'button';
-  pillBtn.className = 'pill';
-  pillBtn.setAttribute('aria-haspopup', 'dialog');
-  const popEl = document.createElement('div');
-  popEl.className = 'popover';
-  popEl.hidden = true;
-  root.append(styleEl, pillBtn, popEl);
-
-  let dragStartX = 0;
-  let dragStartLeft = 0;
-  let dragged = false;
-
-  const onPointerDown = (e) => {
-    if (e.button !== 0) return;
-    dragStartX = e.clientX;
-    dragStartLeft = host.getBoundingClientRect().left;
-    dragged = false;
-    const onMove = (ev) => {
-      const dx = ev.clientX - dragStartX;
-      if (Math.abs(dx) > 4) dragged = true;
-      if (!dragged) return;
-      const w = pillBtn.getBoundingClientRect().width || 84;
-      const left = Math.max(120, Math.min(window.innerWidth - w - 8, Math.round(dragStartLeft + dx)));
-      host.style.left = `${left}px`;
-    };
-    const onUp = async () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      if (dragged) {
-        const w = pillBtn.getBoundingClientRect().width || 84;
-        const offsetX = Math.max(0, Math.round(getAnchorEdge() - w - host.getBoundingClientRect().left));
-        st.topbarMode = 'custom';
-        st.topbarOffsetX = offsetX;
-        positionPopover();
-        try {
-          await api('/api/topbar-position', 'POST', {
-            topbarMode: 'custom',
-            topbarOffsetX: offsetX,
-          });
-        } catch {
-          // ignore
-        }
-      }
-    };
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-  };
-
-  const onPillClick = () => {
-    if (dragged) {
-      dragged = false;
-      return;
-    }
-    st.open = !st.open;
+  const setPopoverOpen = (nextOpen) => {
+    st.open = Boolean(nextOpen);
     renderPill();
     renderPopover();
-    if (st.open) void refreshState().catch(() => {});
-  };
-
-  const onPillDblClick = async () => {
-    st.topbarMode = 'auto-left';
-    st.topbarOffsetX = 0;
-    positionPill();
-    try {
-      await api('/api/topbar-position', 'POST', {
-        topbarMode: 'auto-left',
-        topbarOffsetX: 0,
-      });
-    } catch {
-      // ignore
+    if (st.open) {
+      void api('/api/state', 'GET')
+        .then((data) => {
+          st.sessions = data.sessions || [];
+          renderPill();
+          renderPopover();
+        })
+        .catch(() => {});
     }
   };
+
+  // --- Event isolation on capsuleHost ---
+  const stopMouse = (e) => e.stopPropagation();
+  const stopClick = (e) => e.stopPropagation();
+  const stopKey = (e) => {
+    if (e.key !== 'Escape') e.stopPropagation();
+  };
+  capsuleHost.addEventListener('mousedown', stopMouse);
+  capsuleHost.addEventListener('click', stopClick);
+  capsuleHost.addEventListener('keydown', stopKey);
+  onDispose(() => {
+    capsuleHost.removeEventListener('mousedown', stopMouse);
+    capsuleHost.removeEventListener('click', stopClick);
+    capsuleHost.removeEventListener('keydown', stopKey);
+  });
+
+  const onPillClick = (e) => {
+    e.stopPropagation();
+    setPopoverOpen(!st.open);
+  };
+  pillBtn.addEventListener('click', onPillClick);
+  onDispose(() => pillBtn.removeEventListener('click', onPillClick));
 
   const onPopClick = async (e) => {
     const btn = e.target.closest('button');
     if (!btn) return;
     if (btn.dataset.action === 'close') {
-      st.open = false;
-      renderPill();
-      renderPopover();
+      setPopoverOpen(false);
       return;
     }
     if (btn.dataset.action === 'refresh') {
       try {
-        await api('/api/refresh', 'POST');
-        await refreshState();
+        const snap = await api('/api/refresh', 'POST');
+        st.sessions = snap.sessions || st.sessions;
+        renderPill();
+        renderPopover();
       } catch (err) {
         setBanner(err.message, 'error');
       }
@@ -428,7 +508,10 @@ function mountAgyFoldTopbar(config) {
           focus: '',
         });
         st.sessions = res.snapshot?.sessions || st.sessions;
-        setBanner(res.immediate ? `已就绪：${res.task.command}` : `已排队（第 ${res.queueLength} 位）`, 'ok');
+        setBanner(
+          res.immediate ? `已就绪：${res.task.command}` : `已排队（第 ${res.queueLength} 位）`,
+          'ok'
+        );
       } catch (err) {
         setBanner(err.message, 'error');
       } finally {
@@ -480,52 +563,105 @@ function mountAgyFoldTopbar(config) {
       }
     }
   };
+  popEl.addEventListener('click', onPopClick);
+  onDispose(() => popEl.removeEventListener('click', onPopClick));
 
   const onDocClick = (e) => {
     if (!st.open) return;
-    if (!e.composedPath().includes(host)) {
-      st.open = false;
-      renderPill();
-      renderPopover();
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+    if (!path.includes(capsuleHost) && !path.includes(portalHost)) {
+      setPopoverOpen(false);
     }
   };
-
-  const onResize = () => positionPill();
-  const posTimer = setInterval(positionPill, 1500);
-
-  pillBtn.addEventListener('pointerdown', onPointerDown);
-  pillBtn.addEventListener('click', onPillClick);
-  pillBtn.addEventListener('dblclick', onPillDblClick);
-  popEl.addEventListener('click', onPopClick);
+  const onDocKeyDown = (e) => {
+    if (st.open && e.key === 'Escape') {
+      setPopoverOpen(false);
+    }
+  };
+  const onResize = () => scheduleLayoutSync();
   document.addEventListener('click', onDocClick, true);
+  document.addEventListener('keydown', onDocKeyDown, true);
   window.addEventListener('resize', onResize);
+  onDispose(() => {
+    document.removeEventListener('click', onDocClick, true);
+    document.removeEventListener('keydown', onDocKeyDown, true);
+    window.removeEventListener('resize', onResize);
+  });
 
-  host.__agyfoldSync = (payload) => {
-    if (payload.bridgePort && payload.bridgeToken) {
+  // --- Initial mount + targeted observers ---
+  dockCapsule();
+  renderPill();
+
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(scheduleLayoutSync);
+    ro.observe(document.body);
+    if (observedTitlebar) ro.observe(observedTitlebar);
+    for (const el of document.querySelectorAll(RIGHT_SIDEBAR_SELECTORS.join(', '))) {
+      ro.observe(el);
+    }
+    onDispose(() => ro.disconnect());
+  }
+
+  if (typeof MutationObserver === 'function') {
+    const themeMo = new MutationObserver(scheduleLayoutSync);
+    themeMo.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class', 'style', 'data-theme'],
+    });
+    themeMo.observe(document.body, {
+      attributes: true,
+      attributeFilter: ['class', 'style', 'data-theme'],
+    });
+    onDispose(() => themeMo.disconnect());
+
+    const paneMo = new MutationObserver(scheduleLayoutSync);
+    for (const el of document.querySelectorAll(RIGHT_SIDEBAR_SELECTORS.join(', '))) {
+      paneMo.observe(el, {
+        attributes: true,
+        attributeFilter: ['style', 'class', 'hidden', 'aria-hidden'],
+      });
+    }
+    onDispose(() => paneMo.disconnect());
+  }
+
+  if (typeof window.matchMedia === 'function') {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onMq = () => scheduleLayoutSync();
+    mq.addEventListener?.('change', onMq);
+    onDispose(() => mq.removeEventListener?.('change', onMq));
+  }
+
+  // Expose lightweight probe, hot-rebind, incremental sync, and deterministic cleanup
+  capsuleHost.__agyfoldProbe = () => {
+    const r = capsuleHost.getBoundingClientRect();
+    return {
+      alive: true,
+      widgetHash: WIDGET_HASH,
+      bridgePort: bridge.port,
+      hasToken: Boolean(bridge.token),
+      dockKind: st.dockKind,
+      visible: r.width > 0 && r.height > 0,
+    };
+  };
+  capsuleHost.__agyfoldUpdateBridge = (next) => {
+    if (next?.port && next?.token) {
+      bridge = { port: Number(next.port), token: String(next.token) };
+    }
+    return { rebound: true };
+  };
+  capsuleHost.__agyfoldSync = (payload) => {
+    if (payload?.bridgePort && payload?.bridgeToken) {
       bridge = {
         port: Number(payload.bridgePort),
         token: String(payload.bridgeToken),
       };
     }
-    st.sessions = Array.isArray(payload.sessions) ? payload.sessions : st.sessions;
-    if (payload.topbarMode) st.topbarMode = String(payload.topbarMode);
-    if (payload.topbarOffsetX !== undefined) st.topbarOffsetX = Number(payload.topbarOffsetX);
+    st.sessions = Array.isArray(payload?.sessions) ? payload.sessions : st.sessions;
     renderPill();
     if (st.open) renderPopover();
     return { synced: true };
   };
+  capsuleHost.__agyfoldCleanup = dispose;
 
-  host.__agyfoldCleanup = () => {
-    clearInterval(posTimer);
-    pillBtn.removeEventListener('pointerdown', onPointerDown);
-    pillBtn.removeEventListener('click', onPillClick);
-    pillBtn.removeEventListener('dblclick', onPillDblClick);
-    popEl.removeEventListener('click', onPopClick);
-    document.removeEventListener('click', onDocClick, true);
-    window.removeEventListener('resize', onResize);
-  };
-
-  document.body.appendChild(host);
-  renderPill();
-  return { mounted: true };
+  return { mounted: true, dockKind: st.dockKind };
 }
