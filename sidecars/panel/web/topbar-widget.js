@@ -508,12 +508,20 @@ function mountAgyFoldTopbar(config) {
           focus: '',
         });
         st.sessions = res.snapshot?.sessions || st.sessions;
-        setBanner(
-          res.immediate
-            ? `已入队：下次发消息尝试注入，或复制 ${res.task.command}`
-            : `已排队（第 ${res.queueLength} 位），本轮结束后触发`,
-          'info'
-        );
+        if (res.dispatched) {
+          setBanner('已触发原生 /compact 压缩', 'ok');
+        } else if (res.dispatchReason === 'already_compacted') {
+          setBanner('当前会话已压缩', 'info');
+        } else if (
+          res.dispatchReason === 'main_running' ||
+          res.dispatchReason === 'subagent_running' ||
+          res.dispatchReason === 'step_busy_or_waiting' ||
+          !res.immediate
+        ) {
+          setBanner(`已排队（第 ${res.queueLength} 位），结束后自动压缩`, 'info');
+        } else {
+          setBanner(`已入队（${res.dispatchReason || '等待中'}），可点复制`, 'warn');
+        }
       } catch (err) {
         setBanner(err.message, 'error');
       } finally {

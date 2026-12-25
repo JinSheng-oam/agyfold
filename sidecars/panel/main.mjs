@@ -4,6 +4,11 @@ import { createServer } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, loadHistory, saveConfig, saveHistory } from './lib/config.mjs';
+import {
+  dispatchCompactViaAgentApi,
+  dispatchNativeCompactViaLsRpc,
+  getDispatcherStatus,
+} from './lib/dispatcher.mjs';
 import { sendDesktopNotification } from './lib/notifier.mjs';
 import { SessionQueueManager } from './lib/queue-manager.mjs';
 import {
@@ -134,7 +139,81 @@ export function createAgyFoldRuntime({
   const sseClients = new Set();
   /** @type {Array<object>} */
   const recentHookEvents = [];
+  /** @type {Set<string>} */
+  const dispatchInFlight = new Set();
+  /** @type {Map<string, number>} */
+  const dispatchCooldownUntil = new Map();
+  /** @type {Map<string, ReturnType<typeof setTimeout>>} */
+  const dispatchTimers = new Map();
   let tickTimer = null;
+
+  function useNativeDispatch() {
+    const cfg = manager.getConfig();
+    return cfg.injectMode !== 'notify' && cfg.dispatchMode !== 'notify' && cfg.dispatchMode !== 'hook';
+  }
+
+  async function tryDispatchHead(conversationId, { ignoreCooldown = false } = {}) {
+    if (!useNativeDispatch()) {
+      return { ok: false, status: 'skipped', reason: 'notify_mode' };
+    }
+    const session = manager.sessions.get(conversationId);
+    if (!session || session.queue.length === 0) {
+      return { ok: false, status: 'skipped', reason: 'empty_queue' };
+    }
+    if (session.state === 'COMPACTING') {
+      return { ok: false, status: 'skipped', reason: 'already_compacting' };
+    }
+    if (dispatchInFlight.has(conversationId)) {
+      return { ok: false, status: 'skipped', reason: 'dispatch_in_flight' };
+    }
+    const nowMs = Date.now();
+    if (!ignoreCooldown && nowMs < (dispatchCooldownUntil.get(conversationId) || 0)) {
+      return { ok: false, status: 'skipped', reason: 'cooldown' };
+    }
+
+    const head = session.queue[0];
+    const mode = manager.getConfig().dispatchMode || 'auto';
+    dispatchInFlight.add(conversationId);
+    try {
+      let result = null;
+      if (mode === 'auto' || mode === 'lsRpc') {
+        result = await dispatchNativeCompactViaLsRpc({
+          conversationId,
+          focus: head.focus,
+        });
+      }
+      if ((!result || result.status === 'unsupported') && (mode === 'auto' || mode === 'agentapi')) {
+        result = await dispatchCompactViaAgentApi({
+          conversationId,
+          focus: head.focus,
+        });
+      }
+      if (result?.ok && result.status === 'triggered') {
+        manager.markCompactingStarted(conversationId, head.id);
+        dispatchCooldownUntil.delete(conversationId);
+        return result;
+      }
+      if (result?.reason === 'already_compacted') {
+        manager.cancelTask(conversationId, head.id);
+      }
+      dispatchCooldownUntil.set(conversationId, nowMs + 8_000);
+      return result || { ok: false, status: 'unsupported', reason: 'dispatch_unavailable' };
+    } finally {
+      dispatchInFlight.delete(conversationId);
+    }
+  }
+
+  function scheduleDispatchHead(conversationId, delayMs = 350) {
+    if (!useNativeDispatch()) return;
+    const prev = dispatchTimers.get(conversationId);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(() => {
+      dispatchTimers.delete(conversationId);
+      void tryDispatchHead(conversationId, { ignoreCooldown: true });
+    }, delayMs);
+    timer.unref?.();
+    dispatchTimers.set(conversationId, timer);
+  }
 
   function logHookEvent(event, payload, decision) {
     recentHookEvents.unshift({
@@ -180,6 +259,13 @@ export function createAgyFoldRuntime({
     if (enableTicker && !tickTimer) {
       tickTimer = setInterval(() => {
         manager.tick();
+        if (useNativeDispatch()) {
+          for (const session of manager.sessions.values()) {
+            if (session.state === 'IDLE' && session.queue.length > 0) {
+              void tryDispatchHead(session.conversationId);
+            }
+          }
+        }
         if (sseClients.size > 0) {
           broadcastEvent('tick', manager.getSnapshot());
         }
@@ -194,6 +280,8 @@ export function createAgyFoldRuntime({
   function stopBackground() {
     stopTopbarLoop();
     stopBridgeServer();
+    for (const timer of dispatchTimers.values()) clearTimeout(timer);
+    dispatchTimers.clear();
     if (tickTimer) {
       clearInterval(tickTimer);
       tickTimer = null;
@@ -264,6 +352,15 @@ export function createAgyFoldRuntime({
         return jsonPayload({ ok: true, config: manager.getConfig() });
       }
 
+      if (pathname === '/api/dispatch/status' && method === 'GET') {
+        return jsonPayload({
+          ok: true,
+          ...getDispatcherStatus(),
+          dispatchMode: manager.getConfig().dispatchMode,
+          injectMode: manager.getConfig().injectMode,
+        });
+      }
+
       if (pathname === '/api/queue' && method === 'POST') {
         const targetId = manager.resolveConversationId(body?.conversationId);
         if (!targetId) {
@@ -274,7 +371,20 @@ export function createAgyFoldRuntime({
           focus: body?.focus || '',
         });
         if (!res.ok) return jsonPayload(res, 400);
-        return jsonPayload({ ...res, snapshot: manager.getSnapshot() });
+
+        let dispatchResult = null;
+        if (res.immediate && useNativeDispatch()) {
+          dispatchResult = await tryDispatchHead(targetId, { ignoreCooldown: true });
+        }
+
+        return jsonPayload({
+          ...res,
+          dispatched: Boolean(dispatchResult?.ok && dispatchResult.status === 'triggered'),
+          dispatchStatus: dispatchResult?.status || (res.immediate ? 'skipped' : 'queued'),
+          dispatchReason: dispatchResult?.reason || '',
+          dispatchMethod: dispatchResult?.method || '',
+          snapshot: manager.getSnapshot(),
+        });
       }
 
       if (pathname === '/api/queue/cancel' && method === 'POST') {
@@ -393,6 +503,21 @@ export function createAgyFoldRuntime({
             }
           }
         }
+        if (useNativeDispatch()) {
+          const savedMode = manager.config.autoInjectCompact;
+          manager.config.autoInjectCompact = false;
+          let decision;
+          try {
+            decision = manager.handlePostInvocation(postPayload);
+          } finally {
+            manager.config.autoInjectCompact = savedMode;
+          }
+          logHookEvent('PostInvocation', postPayload, decision);
+          if (existing && existing.queue.length > 0 && decision.state === 'IDLE') {
+            scheduleDispatchHead(convId, 350);
+          }
+          return jsonPayload({ ok: true, action: 'proceed', hookResponse: {} });
+        }
         const decision = manager.handlePostInvocation(postPayload);
         logHookEvent('PostInvocation', postPayload, decision);
         if (decision.action === 'inject' && decision.command) {
@@ -412,6 +537,11 @@ export function createAgyFoldRuntime({
       if (pathname === '/api/hook/stop' && method === 'POST') {
         const decision = manager.handleStop(body || {});
         logHookEvent('Stop', body, decision);
+        const convId = manager.resolveConversationId(body?.conversationId);
+        const existing = convId ? manager.sessions.get(convId) : null;
+        if (existing && existing.queue.length > 0 && useNativeDispatch()) {
+          scheduleDispatchHead(convId, 350);
+        }
         return jsonPayload({ ok: true, action: decision.action, hookResponse: {} });
       }
 
@@ -546,6 +676,7 @@ const ROUTES = [
   { path: '/api/topbar', method: 'POST' },
   { path: '/api/topbar-position', method: 'POST' },
   { path: '/api/reload', method: 'POST' },
+  { path: '/api/dispatch/status', method: 'GET' },
 ];
 
 async function startLoopbackControlServer(runtime, preferredPort) {

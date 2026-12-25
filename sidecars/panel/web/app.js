@@ -405,10 +405,21 @@
       state.focusDrafts.delete(conversationId);
       state.focusOpen.delete(conversationId);
       if (res.snapshot) applySnapshot(res.snapshot);
-      if (res.immediate) {
-        showBanner(`已入队：下次发消息时尝试注入，或点复制粘贴 ${res.task.command}`, 'info', 5500);
+      if (res.dispatched) {
+        showBanner(`已触发原生 /compact 压缩${res.dispatchMethod ? ` (${res.dispatchMethod})` : ''}`, 'ok', 4000);
+      } else if (res.dispatchReason === 'already_compacted') {
+        showBanner('当前会话已压缩，无需重复执行', 'info', 3500);
+      } else if (
+        res.dispatchReason === 'main_running' ||
+        res.dispatchReason === 'subagent_running' ||
+        res.dispatchReason === 'step_busy_or_waiting' ||
+        !res.immediate
+      ) {
+        showBanner(`已排队（第 ${res.queueLength} 位），当前任务结束后自动压缩`, 'info', 4000);
+      } else if (res.dispatchReason) {
+        showBanner(`已入队，暂未直连触发（${res.dispatchReason}），可点复制粘贴 ${res.task.command}`, 'warn', 5500);
       } else {
-        showBanner(`已排队（第 ${res.queueLength} 位），本轮结束后自动触发`, 'info', 4000);
+        showBanner(`已入队，可点复制粘贴 ${res.task.command}`, 'info', 4500);
       }
     } catch (err) {
       showBanner(err.message, 'error', 5000);

@@ -87,6 +87,7 @@ test('full enqueue -> post inject -> concurrent pre wait -> release flow works o
     enableNotifications: false,
     enableTicker: false,
   });
+  runtime.manager.updateConfig({ dispatchMode: 'hook' });
   const server = runtime.createHttpServer();
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address();

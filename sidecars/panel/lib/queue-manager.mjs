@@ -461,6 +461,37 @@ export class SessionQueueManager extends EventEmitter {
   }
 
   /**
+   * Marks the queued task as actively COMPACTING after native LS RPC / agentapi dispatch succeeds.
+   */
+  markCompactingStarted(conversationId, taskId) {
+    const session = this.sessions.get(conversationId);
+    if (!session || !session.queue.length) return null;
+    const idx = taskId ? session.queue.findIndex((q) => q.id === taskId) : 0;
+    if (idx < 0) return null;
+    const [task] = session.queue.splice(idx, 1);
+    const ts = this.now();
+    session.state = SessionState.COMPACTING;
+    session.lastActivityAt = ts;
+    session.updatedAt = ts;
+    session.lastCompactionFocus = task.focus;
+    session.lastCompactCommand = task.command;
+    session.activeCompaction = {
+      id: task.id,
+      source: task.source,
+      focus: task.focus,
+      command: task.command,
+      startedAt: ts,
+      beforeTokens: session.totalInputTokens,
+      startCheckpointStep: session.lastCheckpointStep,
+    };
+    if (task.source === 'auto') {
+      session.hardAutoQueuedForRun = true;
+    }
+    this.emit('change', this.getSnapshot());
+    return task;
+  }
+
+  /**
    * Enqueues a compaction task in the conversation's FIFO queue.
    * When `immediateIfIdle` is true and session is IDLE, marks ready for immediate dispatch
    * (returning `compactCommand` so callers/UI can inject or copy it).

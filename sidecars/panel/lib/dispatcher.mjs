@@ -1,0 +1,333 @@
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const CONNECT_SERVICE_PREFIX = '/exa.language_server_pb.LanguageServerService/';
+
+function isLsRunStatusBusy(rawStatus) {
+  const s = String(rawStatus || '').trim().toUpperCase();
+  return (
+    s === 'CASCADE_RUN_STATUS_RUNNING' ||
+    s === 'CASCADE_RUN_STATUS_CANCELING' ||
+    s === 'RUN_STATE_RUNNING' ||
+    s === 'RUN_STATE_CANCELLING'
+  );
+}
+
+function isStepWaitingOrRunning(step) {
+  const st = String(step?.status || '').trim().toUpperCase();
+  return st.includes('RUNNING') || st.includes('WAITING') || st.includes('PENDING');
+}
+
+function isCompactUserInputStep(step) {
+  const ui = step?.userInput;
+  if (!ui || typeof ui !== 'object') return false;
+  const items = Array.isArray(ui.items) ? ui.items : [];
+  for (const entry of items) {
+    const sc = entry?.item?.slashCommand?.info || entry?.slashCommand?.info;
+    if (String(sc?.name || '').trim().toLowerCase() === 'compact') return true;
+    if (/^\s*\/compact\b/i.test(String(entry?.text || ''))) return true;
+  }
+  return /^\s*\/compact\b/i.test(String(ui.userResponse || ''));
+}
+
+function findSummaryParentId(summary) {
+  return String(
+    summary?.rootConversationId ||
+      summary?.parentConversationId ||
+      summary?.trajectoryMetadata?.rootConversationId ||
+      summary?.trajectoryMetadata?.parentConversationId ||
+      ''
+  ).trim();
+}
+
+export function resolveLsEndpoint(env = process.env) {
+  const addr = String(env.ANTIGRAVITY_LS_ADDRESS || '').trim().replace(/^https?:\/\//i, '');
+  const csrf = String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  if (!addr || !csrf) return null;
+  // Strictly allow loopback LS addresses only
+  const hostOnly = addr.split('/')[0];
+  if (!/^(?:127\.0\.0\.1|localhost|\[::1\]):\d+$/i.test(hostOnly)) {
+    return null;
+  }
+  return {
+    baseUrl: `http://${hostOnly}`,
+    csrfToken: csrf,
+  };
+}
+
+export function resolveAgentApiPath() {
+  const binName = process.platform === 'win32' ? 'agentapi.bat' : 'agentapi';
+  const candidate = join(homedir(), '.gemini', 'antigravity', 'bin', binName);
+  return existsSync(candidate) ? candidate : '';
+}
+
+export function getDispatcherStatus(env = process.env) {
+  const ls = resolveLsEndpoint(env);
+  const agentApi = resolveAgentApiPath();
+  return {
+    hasLsEnv: Boolean(ls),
+    hasAgentApi: Boolean(agentApi),
+  };
+}
+
+export async function callLocalLsRpc(method, body = {}, timeoutMs = 5000, env = process.env) {
+  const ep = resolveLsEndpoint(env);
+  if (!ep) {
+    const err = new Error('ls_unavailable');
+    err.code = 'LS_UNAVAILABLE';
+    throw err;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
+  try {
+    const res = await fetch(`${ep.baseUrl}${CONNECT_SERVICE_PREFIX}${method}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-codeium-csrf-token': ep.csrfToken,
+      },
+      body: JSON.stringify(body || {}),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(`HTTP ${res.status}: ${txt.slice(0, 120)}`);
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Dispatches native `/compact` via local Language Server Connect RPC using host-injected
+ * `ANTIGRAVITY_LS_ADDRESS` & `ANTIGRAVITY_CSRF_TOKEN`.
+ *
+ * Atomic pre-flight checks:
+ * 1. Target exists, is a main conversation, is IDLE, and has no running subagents;
+ * 2. Last live step isn't running/waiting/already compacted/already queued for /compact;
+ * 3. Preserves `userConfig` and `userAgentSpec` to keep Prompt Cache prefix intact;
+ * 4. Confirms system `compact` slash command exists before sending `SendUserCascadeMessage`.
+ */
+export async function dispatchNativeCompactViaLsRpc({
+  conversationId,
+  focus = '',
+  env = process.env,
+  callLsRpcFn = null,
+  timeoutMs = 8000,
+} = {}) {
+  const cleanId = String(conversationId || '').trim();
+  if (!cleanId) {
+    return { ok: false, status: 'skipped', reason: 'missing_conversation_id' };
+  }
+  const rpc = callLsRpcFn || ((m, b, t) => callLocalLsRpc(m, b, t, env));
+  if (!callLsRpcFn && !resolveLsEndpoint(env)) {
+    return { ok: false, status: 'unsupported', reason: 'ls_unavailable' };
+  }
+
+  let allTraj;
+  try {
+    allTraj = await rpc('GetAllCascadeTrajectories', {}, 4000);
+  } catch (err) {
+    return {
+      ok: false,
+      status: 'failed',
+      reason: `list_failed:${String(err?.message || err).slice(0, 100)}`,
+    };
+  }
+
+  const summaries =
+    allTraj?.trajectorySummaries && typeof allTraj.trajectorySummaries === 'object'
+      ? allTraj.trajectorySummaries
+      : {};
+  const targetLower = cleanId.toLowerCase();
+  let matchedId = '';
+  let targetSummary = null;
+  for (const [id, sum] of Object.entries(summaries)) {
+    if (String(id).toLowerCase() === targetLower) {
+      matchedId = id;
+      targetSummary = sum;
+      break;
+    }
+  }
+  if (!matchedId || !targetSummary) {
+    return { ok: false, status: 'skipped', reason: 'conversation_not_found' };
+  }
+
+  const ownParent = findSummaryParentId(targetSummary).toLowerCase();
+  if (ownParent && ownParent !== targetLower) {
+    return { ok: false, status: 'skipped', reason: 'not_main_conversation' };
+  }
+  if (isLsRunStatusBusy(targetSummary.status)) {
+    return { ok: false, status: 'skipped', reason: 'main_running' };
+  }
+  for (const [id, sum] of Object.entries(summaries)) {
+    if (String(id).toLowerCase() === targetLower) continue;
+    if (findSummaryParentId(sum).toLowerCase() === targetLower && isLsRunStatusBusy(sum?.status)) {
+      return { ok: false, status: 'skipped', reason: 'subagent_running' };
+    }
+  }
+
+  let cascadeConfig = null;
+  let customAgentSpec = null;
+  const stepCount = Math.max(0, Number(targetSummary.stepCount || 0));
+  const rawLastUiIdx = Number(targetSummary.lastUserInputStepIndex);
+  const stepOffset =
+    Number.isFinite(rawLastUiIdx) && rawLastUiIdx >= 0
+      ? Math.floor(rawLastUiIdx)
+      : Math.max(0, stepCount - 30);
+
+  if (stepCount > 0) {
+    try {
+      const stepsRes = await rpc(
+        'GetCascadeTrajectorySteps',
+        {
+          cascadeId: matchedId,
+          stepOffset,
+          verbosity: 'CLIENT_TRAJECTORY_VERBOSITY_PROD_UI',
+        },
+        5000
+      );
+      const steps = Array.isArray(stepsRes?.steps) ? stepsRes.steps : [];
+      let lastLiveStep = null;
+      let lastUserInputStep = null;
+      for (let i = steps.length - 1; i >= 0; i -= 1) {
+        const st = steps[i];
+        if (!st || String(st.status || '').toUpperCase().includes('REVERTED')) continue;
+        if (isStepWaitingOrRunning(st)) {
+          return { ok: false, status: 'skipped', reason: 'step_busy_or_waiting' };
+        }
+        if (!lastLiveStep) lastLiveStep = st;
+        if (!lastUserInputStep && st.type === 'CORTEX_STEP_TYPE_USER_INPUT') {
+          lastUserInputStep = st;
+        }
+      }
+      if (lastLiveStep?.type === 'CORTEX_STEP_TYPE_CHECKPOINT') {
+        return { ok: false, status: 'skipped', reason: 'already_compacted' };
+      }
+      if (lastUserInputStep) {
+        if (isCompactUserInputStep(lastUserInputStep) && lastLiveStep === lastUserInputStep) {
+          return { ok: false, status: 'skipped', reason: 'compact_already_queued' };
+        }
+        cascadeConfig =
+          lastUserInputStep.userInput?.userConfig ||
+          lastUserInputStep.userInput?.lastUserConfig ||
+          null;
+        customAgentSpec = lastUserInputStep.userInput?.userAgentSpec || null;
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        status: 'failed',
+        reason: `steps_failed:${String(err?.message || err).slice(0, 100)}`,
+      };
+    }
+  }
+
+  let compactCmd = null;
+  try {
+    const slashRes = await rpc('GetSlashCommands', { cascadeId: matchedId }, 4000);
+    const commands = Array.isArray(slashRes?.commands) ? slashRes.commands : [];
+    compactCmd =
+      commands.find((cmd) => {
+        const info = cmd?.info || cmd;
+        const name = String(info?.name || '').trim().toLowerCase();
+        const type = info?.type;
+        const isSystem =
+          type === undefined ||
+          type === null ||
+          type === 1 ||
+          String(type).toUpperCase() === 'SLASH_COMMAND_TYPE_SYSTEM';
+        return name === 'compact' && isSystem;
+      }) || null;
+  } catch {
+    return { ok: false, status: 'unsupported', reason: 'slash_commands_unavailable' };
+  }
+  if (!compactCmd) {
+    return { ok: false, status: 'unsupported', reason: 'compact_command_unavailable' };
+  }
+
+  const slashInfo =
+    compactCmd.info && typeof compactCmd.info === 'object'
+      ? compactCmd.info
+      : { name: 'compact', type: 'SLASH_COMMAND_TYPE_SYSTEM' };
+
+  const cleanFocus = String(focus || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+  const items = [{ item: { slashCommand: { info: slashInfo } } }];
+  if (cleanFocus) {
+    items.push({ text: cleanFocus });
+  }
+
+  const sendBody = {
+    cascadeId: matchedId,
+    items,
+    ...(cascadeConfig ? { cascadeConfig } : {}),
+    ...(customAgentSpec ? { customAgentSpec } : {}),
+  };
+
+  try {
+    await rpc('SendUserCascadeMessage', sendBody, Math.max(2000, timeoutMs));
+    return {
+      ok: true,
+      status: 'triggered',
+      reason: 'dispatched',
+      method: 'lsRpc',
+      cascadeId: matchedId,
+      hasPreservedConfig: Boolean(cascadeConfig),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 'failed',
+      reason: String(err?.message || err || 'rpc_failed').slice(0, 160),
+    };
+  }
+}
+
+/**
+ * Fallback via official Antigravity `agentapi send-message --as-user` CLI (sidecar-only).
+ */
+export function dispatchCompactViaAgentApi({ conversationId, focus = '', timeoutMs = 8000 } = {}) {
+  const cleanId = String(conversationId || '').trim();
+  if (!cleanId || !/^[A-Za-z0-9._-]+$/.test(cleanId)) {
+    return Promise.resolve({ ok: false, status: 'skipped', reason: 'invalid_conversation_id' });
+  }
+  const bin = resolveAgentApiPath();
+  if (!bin) {
+    return Promise.resolve({ ok: false, status: 'unsupported', reason: 'agentapi_unavailable' });
+  }
+  const cleanFocus = String(focus || '')
+    .replace(/[\r\n&|<>^%`"$]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 260);
+  const message = cleanFocus ? `/compact ${cleanFocus}` : '/compact';
+
+  return new Promise((resolve) => {
+    const args = ['send-message', '--as-user', cleanId, message];
+    const isWinBat = process.platform === 'win32' && /\.bat$/i.test(bin);
+    const cmd = isWinBat ? 'cmd.exe' : bin;
+    const finalArgs = isWinBat ? ['/d', '/s', '/c', bin, ...args] : args;
+
+    execFile(cmd, finalArgs, { timeout: timeoutMs, windowsHide: true }, (err, _stdout, stderr) => {
+      if (err) {
+        resolve({
+          ok: false,
+          status: 'failed',
+          reason: String(stderr || err.message || 'agentapi_failed').trim().slice(0, 160),
+        });
+        return;
+      }
+      resolve({
+        ok: true,
+        status: 'triggered',
+        reason: 'dispatched',
+        method: 'agentapi',
+        cascadeId: cleanId,
+      });
+    });
+  });
+}

@@ -15,6 +15,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   enableDesktopNotify: true,
   autoInjectCompact: true,
   injectMode: 'userMessage', // 'userMessage' | 'notify'
+  dispatchMode: 'auto', // 'auto' | 'lsRpc' | 'agentapi' | 'hook' | 'notify'
   showTopbar: false,
   topbarMode: 'auto-left', // 'auto-left' | 'auto-right' | 'custom'
   topbarOffsetX: 0,
@@ -118,6 +119,15 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
       : base.injectMode === 'notify'
         ? 'notify'
         : 'userMessage';
+  const rawDispatch = String(src.dispatchMode ?? base.dispatchMode ?? 'auto');
+  const dispatchMode =
+    rawDispatch === 'auto' ||
+    rawDispatch === 'lsRpc' ||
+    rawDispatch === 'agentapi' ||
+    rawDispatch === 'hook' ||
+    rawDispatch === 'notify'
+      ? rawDispatch
+      : 'auto';
   const showTopbar =
     typeof src.showTopbar === 'boolean' ? src.showTopbar : Boolean(base.showTopbar);
   const rawTopbarMode = String(src.topbarMode ?? base.topbarMode ?? 'auto-left');
@@ -145,6 +155,7 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     enableDesktopNotify,
     autoInjectCompact,
     injectMode,
+    dispatchMode,
     showTopbar,
     topbarMode,
     topbarOffsetX,
