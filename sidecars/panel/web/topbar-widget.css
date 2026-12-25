@@ -855,3 +855,37 @@
   border-radius: 8px;
   background: var(--af-subtle);
 }
+
+.toast {
+  position: fixed;
+  top: 36px;
+  left: 16px;
+  max-width: min(300px, calc(100vw - 16px));
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--af-border);
+  background: var(--af-bg);
+  color: var(--af-text);
+  box-shadow: var(--af-shadow);
+  font-size: 11.5px;
+  font-weight: 500;
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.toast.ok {
+  border-color: rgba(22, 163, 74, 0.35);
+  color: var(--af-ok);
+}
+
+.toast.warn {
+  border-color: rgba(217, 119, 6, 0.4);
+  color: var(--af-warn);
+}
+
+.toast.error {
+  border-color: rgba(220, 38, 38, 0.4);
+  color: var(--af-danger);
+}

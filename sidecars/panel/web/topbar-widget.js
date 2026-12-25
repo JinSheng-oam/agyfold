@@ -195,7 +195,12 @@ function mountAgyFoldTopbar(config) {
   const popEl = document.createElement('div');
   popEl.className = 'popover';
   popEl.hidden = true;
-  portalRoot.append(portalStyle, popEl);
+  const toastEl = document.createElement('div');
+  toastEl.className = 'toast';
+  toastEl.setAttribute('role', 'status');
+  toastEl.setAttribute('aria-live', 'polite');
+  toastEl.hidden = true;
+  portalRoot.append(portalStyle, popEl, toastEl);
 
   onDispose(() => {
     capsuleHost.remove();
@@ -423,6 +428,32 @@ function mountAgyFoldTopbar(config) {
     saveSettingsBtn: popEl.querySelector('[data-role="save-settings"]'),
     banner: popEl.querySelector('[data-role="banner"]'),
     body: popEl.querySelector('[data-role="body"]'),
+  };
+
+  let toastTimer = null;
+  onDispose(() => clearTimeout(toastTimer));
+  const showToast = (text, type = 'info', autoHideMs = 2800) => {
+    clearTimeout(toastTimer);
+    if (!text) {
+      toastEl.hidden = true;
+      return;
+    }
+    toastEl.className = `toast ${type}`;
+    toastEl.textContent = text;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const cr = capsuleHost.getBoundingClientRect();
+    const top = Math.max(8, Math.min(vh - 48, Math.round(cr.bottom + 6)));
+    toastEl.hidden = false;
+    const tw = toastEl.offsetWidth || 160;
+    const left = Math.max(8, Math.min(vw - tw - 8, Math.round(cr.right - tw)));
+    toastEl.style.top = `${top}px`;
+    toastEl.style.left = `${left}px`;
+    if (autoHideMs > 0) {
+      toastTimer = setTimeout(() => {
+        toastEl.hidden = true;
+      }, autoHideMs);
+    }
   };
 
   let bannerTimer = null;
@@ -950,13 +981,166 @@ function mountAgyFoldTopbar(config) {
       setPopoverOpen(false);
     }
   };
+
+  // --- Composer Enter intercept: `compact` / `fold` / `/fold [focus]` / `/compact [focus]` (when BUSY) ---
+  const parseComposerCompactCommand = (rawText, isBusy) => {
+    const cleaned = String(rawText ?? '')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\u00A0/g, ' ')
+      .trim();
+    if (!cleaned || /[\r\n]/.test(cleaned)) return null;
+
+    const slashCompact = /^\/compact(?:\s+(.+))?$/i.exec(cleaned);
+    if (slashCompact) {
+      if (!isBusy) return null; // Let native /compact run directly when IDLE
+      return { focus: (slashCompact[1] || '').trim(), source: 'manual' };
+    }
+
+    const slashFold = /^\/fold(?:\s+(.+))?$/i.exec(cleaned);
+    if (slashFold) {
+      return { focus: (slashFold[1] || '').trim(), source: 'skill' };
+    }
+
+    if (/^(?:compact|fold)$/i.test(cleaned)) {
+      return { focus: '', source: 'manual' };
+    }
+    return null;
+  };
+
+  const getActiveConversationId = () => {
+    const m = /\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(
+      String(window.location?.pathname || '')
+    );
+    if (m) return m[1];
+    return st.sessions[0]?.conversationId || '';
+  };
+
+  const isComposerElement = (el) => {
+    if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+    if (capsuleHost.contains(el) || portalHost.contains(el)) return false;
+    if (el.getAttribute('contenteditable') === 'true' && el.hasAttribute('data-lexical-editor')) {
+      return true;
+    }
+    if (el.tagName === 'TEXTAREA') {
+      const hint = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''}`;
+      return /消息|message|prompt|ask/i.test(hint);
+    }
+    return false;
+  };
+
+  const clearComposerElement = (el) => {
+    try {
+      el.focus();
+      if (el.tagName === 'TEXTAREA') {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+        if (setter) setter.call(el, '');
+        else el.value = '';
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      }
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      const deleted = typeof document.execCommand === 'function'
+        ? document.execCommand('delete', false, null)
+        : false;
+      if (!deleted) {
+        el.dispatchEvent(
+          new InputEvent('beforeinput', {
+            inputType: 'deleteContentBackward',
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  let interceptInFlight = false;
+  const onComposerKeyDown = (e) => {
+    if (disposed || e.key !== 'Enter') return;
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
+
+    const target = e.target;
+    if (!isComposerElement(target)) return;
+
+    const rawText = target.tagName === 'TEXTAREA' ? target.value : target.textContent;
+    const convId = getActiveConversationId();
+    const session = st.sessions.find((s) => s.conversationId === convId);
+    const isBusy = session ? session.state === 'BUSY' || session.state === 'COMPACTING' : false;
+    const parsed = parseComposerCompactCommand(rawText, isBusy);
+    if (!parsed) return;
+
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (interceptInFlight) return;
+    if (!convId) {
+      showToast('AgyFold：未识别当前会话', 'warn');
+      return;
+    }
+
+    clearComposerElement(target);
+    interceptInFlight = true;
+    void (async () => {
+      try {
+        const res = await api('/api/queue', 'POST', {
+          conversationId: convId,
+          source: parsed.source,
+          focus: parsed.focus,
+        });
+        st.sessions = res.snapshot?.sessions || st.sessions;
+        st.history = res.snapshot?.history || st.history;
+        renderPill();
+        if (st.open) renderPopover();
+
+        let msg = '';
+        let type = 'info';
+        if (res.dispatched) {
+          msg = '已触发原生 /compact 压缩';
+          type = 'ok';
+        } else if (res.dispatchReason === 'already_compacted') {
+          msg = '当前会话已压缩，无需重复执行';
+        } else if (
+          res.dispatchReason === 'main_running' ||
+          res.dispatchReason === 'subagent_running' ||
+          res.dispatchReason === 'step_busy_or_waiting' ||
+          !res.immediate
+        ) {
+          msg = `已排队压缩（第 ${res.queueLength} 位）`;
+          type = 'ok';
+        } else {
+          msg = `已入队（${res.dispatchReason || '等待执行'}）`;
+          type = 'warn';
+        }
+        if (st.open) setBanner(msg, type, 3500);
+        else showToast(msg, type, 3000);
+      } catch (err) {
+        const msg = `压缩入队失败：${err.message}`;
+        if (st.open) setBanner(msg, 'error', 4500);
+        else showToast(msg, 'error', 4000);
+      } finally {
+        interceptInFlight = false;
+      }
+    })();
+  };
+
   const onResize = () => scheduleLayoutSync();
   document.addEventListener('click', onDocClick, true);
   document.addEventListener('keydown', onDocKeyDown, true);
+  window.addEventListener('keydown', onComposerKeyDown, true);
   window.addEventListener('resize', onResize);
   onDispose(() => {
     document.removeEventListener('click', onDocClick, true);
     document.removeEventListener('keydown', onDocKeyDown, true);
+    window.removeEventListener('keydown', onComposerKeyDown, true);
     window.removeEventListener('resize', onResize);
   });
 

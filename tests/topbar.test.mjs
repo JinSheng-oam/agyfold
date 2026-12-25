@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import vm from 'node:vm';
 import { normalizeConfig } from '../sidecars/panel/lib/config.mjs';
 import {
   isAllowedBridgeOrigin,
@@ -129,4 +131,32 @@ test('normalizeConfig preserves and clamps topbar settings', () => {
   assert.equal(cfg.showTopbar, true);
   assert.equal(cfg.topbarMode, 'auto-left');
   assert.equal(cfg.topbarOffsetX, 4000);
+});
+
+test('topbar composer intercept parses compact/fold commands strictly without hijacking normal prose', () => {
+  const src = readFileSync(new URL('../sidecars/panel/web/topbar-widget.js', import.meta.url), 'utf8');
+  const match = /const parseComposerCompactCommand = \(([\s\S]*?)\n  \};/.exec(src);
+  assert.ok(match, 'parseComposerCompactCommand should exist in topbar-widget.js');
+  const fn = vm.runInThisContext(`((${match[1]}\n  })`);
+
+  // Bare compact / fold always intercept
+  assert.deepEqual(fn('compact', false), { focus: '', source: 'manual' });
+  assert.deepEqual(fn('  COMPACT\u200B ', true), { focus: '', source: 'manual' });
+  assert.deepEqual(fn('fold', false), { focus: '', source: 'manual' });
+
+  // /fold always intercepts (with or without focus)
+  assert.deepEqual(fn('/fold', false), { focus: '', source: 'skill' });
+  assert.deepEqual(fn('/fold 保留报错堆栈', true), { focus: '保留报错堆栈', source: 'skill' });
+
+  // /compact passes through when IDLE, intercepts when BUSY
+  assert.equal(fn('/compact', false), null);
+  assert.equal(fn('/compact 保留迁移脚本', false), null);
+  assert.deepEqual(fn('/compact', true), { focus: '', source: 'manual' });
+  assert.deepEqual(fn('/compact 保留迁移脚本', true), { focus: '保留迁移脚本', source: 'manual' });
+
+  // Normal sentences & multiline text never intercepted
+  assert.equal(fn('compact the layout please', true), null);
+  assert.equal(fn('fold this array', false), null);
+  assert.equal(fn('compact\nsecond line', true), null);
+  assert.equal(fn('', true), null);
 });
