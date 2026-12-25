@@ -22,6 +22,8 @@
     settingsToggle: document.getElementById('settings-toggle'),
     settingsDrawer: document.getElementById('settings-drawer'),
     refreshBtn: document.getElementById('refresh-btn'),
+    topbarToggle: document.getElementById('topbar-toggle'),
+    sessionSummary: document.getElementById('session-summary'),
     banner: document.getElementById('banner'),
     sessionsView: document.getElementById('sessions-view'),
     historyView: document.getElementById('history-view'),
@@ -136,6 +138,10 @@
 
   function renderSessions(sessions) {
     els.tabSessionsCount.textContent = String(sessions.length);
+    if (els.sessionSummary) {
+      const queued = sessions.reduce((sum, s) => sum + (s.queue?.length || 0), 0);
+      els.sessionSummary.textContent = queued > 0 ? `${sessions.length} 会话 · ${queued} 排队` : `${sessions.length} 个会话`;
+    }
     if (!sessions.length) {
       els.sessionList.textContent = '';
       els.sessionList.append(el('div', 'empty-state', '暂无活跃会话'));
@@ -364,6 +370,9 @@
 
   function applySnapshot(snap, { syncSettings = false } = {}) {
     state.snapshot = snap;
+    if (els.topbarToggle && typeof snap?.config?.showTopbar === 'boolean') {
+      els.topbarToggle.checked = snap.config.showTopbar;
+    }
     if (syncSettings && !state.settingsOpen) {
       fillSettingsForm(snap.config);
     }
@@ -498,6 +507,27 @@
         showBanner(err.message, 'error', 4000);
       }
     });
+
+    if (els.topbarToggle) {
+      els.topbarToggle.addEventListener('change', async () => {
+        const enabled = els.topbarToggle.checked;
+        els.topbarToggle.disabled = true;
+        try {
+          const res = await api('POST', '/api/topbar', { enabled });
+          if (state.snapshot?.config) state.snapshot.config.showTopbar = Boolean(res.showTopbar);
+          if (enabled && res.warning) {
+            showBanner(res.warning, 'warn', 5000);
+          } else {
+            showBanner(enabled ? '已开启顶栏快捷入口' : '已关闭顶栏快捷入口', 'ok', 2500);
+          }
+        } catch (err) {
+          els.topbarToggle.checked = !enabled;
+          showBanner(err.message, 'error', 5000);
+        } finally {
+          els.topbarToggle.disabled = false;
+        }
+      });
+    }
   }
 
   function connectSse() {

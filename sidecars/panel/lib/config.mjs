@@ -15,6 +15,9 @@ export const DEFAULT_CONFIG = Object.freeze({
   enableDesktopNotify: true,
   autoInjectCompact: true,
   injectMode: 'userMessage', // 'userMessage' | 'notify'
+  showTopbar: false,
+  topbarMode: 'auto-left', // 'auto-left' | 'auto-right' | 'custom'
+  topbarOffsetX: 0,
 });
 
 const MAX_HISTORY_ENTRIES = 200;
@@ -115,6 +118,19 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
       : base.injectMode === 'notify'
         ? 'notify'
         : 'userMessage';
+  const showTopbar =
+    typeof src.showTopbar === 'boolean' ? src.showTopbar : Boolean(base.showTopbar);
+  const rawTopbarMode = String(src.topbarMode ?? base.topbarMode ?? 'auto-left');
+  const topbarMode =
+    rawTopbarMode === 'auto-left' || rawTopbarMode === 'auto-right' || rawTopbarMode === 'custom'
+      ? rawTopbarMode
+      : 'auto-left';
+  const topbarOffsetX = clampInt(
+    src.topbarOffsetX ?? base.topbarOffsetX,
+    -2000,
+    4000,
+    DEFAULT_CONFIG.topbarOffsetX
+  );
 
   return {
     port,
@@ -129,6 +145,9 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     enableDesktopNotify,
     autoInjectCompact,
     injectMode,
+    showTopbar,
+    topbarMode,
+    topbarOffsetX,
   };
 }
 

@@ -5,6 +5,12 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, loadHistory, saveConfig, saveHistory } from './lib/config.mjs';
 import { sendDesktopNotification } from './lib/notifier.mjs';
 import { SessionQueueManager } from './lib/queue-manager.mjs';
+import {
+  startTopbarLoop,
+  stopBridgeServer,
+  stopTopbarLoop,
+  syncTopbarNow,
+} from './lib/topbar.mjs';
 import { SessionTranscriptWatcher } from './lib/watcher.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -161,9 +167,14 @@ export function createAgyFoldRuntime({
       }, 1000);
       tickTimer.unref?.();
     }
+    if (enableWatcher && manager.getConfig().showTopbar) {
+      startTopbarLoop(() => manager.getSnapshot(), dispatchApi);
+    }
   }
 
   function stopBackground() {
+    stopTopbarLoop();
+    stopBridgeServer();
     if (tickTimer) {
       clearInterval(tickTimer);
       tickTimer = null;
@@ -241,6 +252,48 @@ export function createAgyFoldRuntime({
       if (pathname === '/api/history/clear' && method === 'POST') {
         manager.clearHistory();
         return jsonPayload({ ok: true, history: [] });
+      }
+
+      if (pathname === '/api/topbar' && method === 'POST') {
+        const enabled = Boolean(body?.enabled);
+        const nextConfig = saveConfig({ showTopbar: enabled }, manager.getConfig(), configPath);
+        manager.updateConfig(nextConfig);
+        if (enabled) {
+          const res = await syncTopbarNow({
+            enabled: true,
+            snapshot: manager.getSnapshot(),
+            dispatchFn: dispatchApi,
+          });
+          startTopbarLoop(() => manager.getSnapshot(), dispatchApi);
+          return jsonPayload({
+            ok: true,
+            showTopbar: true,
+            mounted: Boolean(res.ok),
+            warning: res.ok ? '' : res.error || '',
+          });
+        }
+        stopTopbarLoop();
+        await syncTopbarNow({ enabled: false });
+        stopBridgeServer();
+        return jsonPayload({ ok: true, showTopbar: false, mounted: false });
+      }
+
+      if (pathname === '/api/topbar-position' && method === 'POST') {
+        const patch = {};
+        const rawMode = String(body?.topbarMode || '');
+        if (rawMode === 'auto-left' || rawMode === 'auto-right' || rawMode === 'custom') {
+          patch.topbarMode = rawMode;
+        }
+        if (body?.topbarOffsetX !== undefined && Number.isFinite(Number(body.topbarOffsetX))) {
+          patch.topbarOffsetX = Number(body.topbarOffsetX);
+        }
+        const nextConfig = saveConfig(patch, manager.getConfig(), configPath);
+        manager.updateConfig(nextConfig);
+        return jsonPayload({
+          ok: true,
+          topbarMode: nextConfig.topbarMode,
+          topbarOffsetX: nextConfig.topbarOffsetX,
+        });
       }
 
       // --- Hook endpoints (strict protojson-compatible payloads) ---
@@ -429,6 +482,8 @@ const ROUTES = [
   { path: '/api/queue/cancel', method: 'POST' },
   { path: '/api/session/reset', method: 'POST' },
   { path: '/api/history/clear', method: 'POST' },
+  { path: '/api/topbar', method: 'POST' },
+  { path: '/api/topbar-position', method: 'POST' },
 ];
 
 async function startLoopbackControlServer(runtime, preferredPort) {
