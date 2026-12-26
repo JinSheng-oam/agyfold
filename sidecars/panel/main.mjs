@@ -7,7 +7,7 @@ import { loadConfig, loadHistory, saveConfig, saveHistory } from './lib/config.m
 import {
   dispatchCompactViaAgentApi,
   dispatchNativeCompactViaLsRpc,
-  fetchConversationTitles,
+  fetchConversationMeta,
   getDispatcherStatus,
 } from './lib/dispatcher.mjs';
 import { sendDesktopNotification } from './lib/notifier.mjs';
@@ -169,8 +169,8 @@ export function createAgyFoldRuntime({
     for (const id of manager.sessions.keys()) {
       titleQueriedSessionIds.add(id);
     }
-    titleSyncInFlight = fetchConversationTitles()
-      .then((titles) => (titles ? manager.applyHostTitles(titles) : 0))
+    titleSyncInFlight = fetchConversationMeta({ geminiDir })
+      .then((meta) => (meta ? manager.applyHostMetadata(meta) : 0))
       .catch(() => 0)
       .finally(() => {
         titleSyncInFlight = null;

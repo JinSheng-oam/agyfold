@@ -360,4 +360,13 @@ test('applyHostTitles overrides transcript title, survives later transcript refr
   assert.equal(renamed, 1);
   assert.equal(manager.getSnapshot().sessions[0].title, 'AgyFold 开发会话');
   assert.equal(history[0].title, 'AgyFold 开发会话');
+
+  // Project metadata propagates to snapshot
+  const projUpdated = manager.applyHostMetadata(
+    new Map([[id.toLowerCase(), { title: 'AgyFold 开发会话', projectId: 'proj-1', projectName: 'agyfold' }]])
+  );
+  assert.equal(projUpdated, 1);
+  const s = manager.getSnapshot().sessions[0];
+  assert.equal(s.projectId, 'proj-1');
+  assert.equal(s.projectName, 'agyfold');
 });

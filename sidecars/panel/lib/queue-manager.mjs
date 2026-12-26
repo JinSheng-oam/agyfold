@@ -105,6 +105,8 @@ export class SessionQueueManager extends EventEmitter {
         product: meta.product || 'desktop',
         title: meta.title || '',
         titleSource: meta.titleSource || (meta.title ? 'transcript' : ''),
+        projectId: meta.projectId || '',
+        projectName: meta.projectName || '',
         model: meta.model || '',
         transcriptPath: meta.transcriptPath || '',
         state: SessionState.IDLE,
@@ -147,6 +149,8 @@ export class SessionQueueManager extends EventEmitter {
         session.title = meta.title;
         session.titleSource = meta.titleSource || 'transcript';
       }
+      if (meta.projectId) session.projectId = meta.projectId;
+      if (meta.projectName) session.projectName = meta.projectName;
       if (meta.model) session.model = meta.model;
       if (meta.transcriptPath) session.transcriptPath = meta.transcriptPath;
     }
@@ -918,41 +922,64 @@ export class SessionQueueManager extends EventEmitter {
   }
 
   /**
-   * Applies authoritative conversation titles from Antigravity's ConversationService.
-   * Host titles override transcript-guessed first-message titles and stay protected
-   * from subsequent transcript refreshes.
+   * Applies authoritative conversation metadata (title & project classification)
+   * from Antigravity's ConversationService. Accepts either a string title or
+   * `{ title, projectId, projectName }` per conversation ID.
    *
-   * @param {Map<string, string>|Record<string, string>} titleMap
-   * @returns {number} Number of sessions whose title was updated
+   * @param {Map<string, string|object>|Record<string, string|object>} metaMap
+   * @returns {number} Number of sessions whose title or project changed
    */
-  applyHostTitles(titleMap) {
-    if (!titleMap) return 0;
+  applyHostMetadata(metaMap) {
+    if (!metaMap) return 0;
     const lookup = new Map();
-    const entries = titleMap instanceof Map ? titleMap.entries() : Object.entries(titleMap);
-    for (const [id, rawTitle] of entries) {
+    const entries = metaMap instanceof Map ? metaMap.entries() : Object.entries(metaMap);
+    for (const [id, rawVal] of entries) {
       const cleanId = String(id || '').trim().toLowerCase();
-      const cleanTitle = String(rawTitle || '').trim().slice(0, 120);
-      if (cleanId && cleanTitle) lookup.set(cleanId, cleanTitle);
+      if (!cleanId) continue;
+      if (typeof rawVal === 'string') {
+        const cleanTitle = rawVal.trim().slice(0, 120);
+        if (cleanTitle) lookup.set(cleanId, { title: cleanTitle, projectId: '', projectName: '' });
+      } else if (rawVal && typeof rawVal === 'object') {
+        const cleanTitle = String(rawVal.title || '').trim().slice(0, 120);
+        const cleanProjId = String(rawVal.projectId || '').trim().slice(0, 100);
+        const cleanProjName = String(rawVal.projectName || '').trim().slice(0, 80);
+        if (cleanTitle || cleanProjId || cleanProjName) {
+          lookup.set(cleanId, {
+            title: cleanTitle,
+            projectId: cleanProjId,
+            projectName: cleanProjName,
+          });
+        }
+      }
     }
     if (lookup.size === 0) return 0;
 
     let updatedSessions = 0;
     for (const session of this.sessions.values()) {
-      const hostTitle = lookup.get(session.conversationId.toLowerCase());
-      if (!hostTitle) continue;
-      if (session.title !== hostTitle || session.titleSource !== 'host') {
-        const titleChanged = session.title !== hostTitle;
-        session.title = hostTitle;
+      const info = lookup.get(session.conversationId.toLowerCase());
+      if (!info) continue;
+      let changed = false;
+      if (info.title && (session.title !== info.title || session.titleSource !== 'host')) {
+        if (session.title !== info.title) changed = true;
+        session.title = info.title;
         session.titleSource = 'host';
-        if (titleChanged) updatedSessions += 1;
       }
+      if (info.projectId && session.projectId !== info.projectId) {
+        session.projectId = info.projectId;
+        changed = true;
+      }
+      if (info.projectName && session.projectName !== info.projectName) {
+        session.projectName = info.projectName;
+        changed = true;
+      }
+      if (changed) updatedSessions += 1;
     }
 
     let updatedHistory = false;
     for (const item of this.history) {
-      const hostTitle = lookup.get(String(item?.conversationId || '').toLowerCase());
-      if (!hostTitle) continue;
-      const clipped = hostTitle.slice(0, 80);
+      const info = lookup.get(String(item?.conversationId || '').toLowerCase());
+      if (!info?.title) continue;
+      const clipped = info.title.slice(0, 80);
       if (item.title !== clipped) {
         item.title = clipped;
         updatedHistory = true;
@@ -966,6 +993,13 @@ export class SessionQueueManager extends EventEmitter {
       this.emit('change', this.getSnapshot());
     }
     return updatedSessions;
+  }
+
+  /**
+   * Backward-compatible alias for applying host conversation titles.
+   */
+  applyHostTitles(titleMap) {
+    return this.applyHostMetadata(titleMap);
   }
 
   /**
@@ -1028,6 +1062,8 @@ export class SessionQueueManager extends EventEmitter {
       shortId: session.conversationId.slice(0, 8),
       product: session.product,
       title: session.title,
+      projectId: session.projectId || '',
+      projectName: session.projectName || '',
       model: session.model,
       state: session.state,
       compacted: isCompacted,

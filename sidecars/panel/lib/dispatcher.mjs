@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -105,21 +105,57 @@ export async function callLocalLsRpc(method, body = {}, timeoutMs = 5000, env = 
 }
 
 /**
- * Fetches authoritative user-visible conversation titles from Antigravity's local
- * `ConversationService/ListConversations` endpoint (`annotations.title`, falling
- * back to `state.summary` when empty). Returns a lowercased-id -> title Map,
+ * Loads user-visible project names from `<geminiDir>/config/projects/*.json`.
+ * Strictly read-only; returns a lowercased-projectId -> name Map.
+ */
+export function loadProjectNames({ geminiDir = '' } = {}) {
+  const base = geminiDir
+    ? String(geminiDir).trim()
+    : String(process.env.ANTIGRAVITY_GEMINI_DIR || '').trim() || join(homedir(), '.gemini');
+  const projectsDir = join(base, 'config', 'projects');
+  const names = new Map();
+  if (!existsSync(projectsDir)) return names;
+
+  let entries;
+  try {
+    entries = readdirSync(projectsDir, { withFileTypes: true });
+  } catch {
+    return names;
+  }
+
+  for (const ent of entries) {
+    if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+    try {
+      const raw = readFileSync(join(projectsDir, ent.name), 'utf8');
+      const data = JSON.parse(raw);
+      const id = String(data?.id || '').trim().toLowerCase();
+      const name = String(data?.name || '').trim().slice(0, 80);
+      if (id && name) names.set(id, name);
+    } catch {
+      // ignore unreadable or malformed project definition
+    }
+  }
+  return names;
+}
+
+/**
+ * Fetches authoritative conversation metadata (title & project mapping) from
+ * Antigravity's local `ConversationService/ListConversations` endpoint.
+ * Returns a lowercased-id -> `{ title, projectId, projectName, isArchived }` Map,
  * or `null` if the local LS endpoint is unavailable or unreachable.
  */
-export async function fetchConversationTitles({
+export async function fetchConversationMeta({
   env = process.env,
   fetchFn = globalThis.fetch,
   timeoutMs = 4000,
   pageSize = 100,
+  geminiDir = '',
 } = {}) {
   const ep = resolveLsEndpoint(env);
   if (!ep || typeof fetchFn !== 'function') return null;
 
-  const titles = new Map();
+  const projectNames = loadProjectNames({ geminiDir });
+  const metaMap = new Map();
   let pageToken = '';
   const clampedPageSize = Math.max(1, Math.min(100, Math.round(Number(pageSize) || 100)));
 
@@ -141,7 +177,7 @@ export async function fetchConversationTitles({
           body: JSON.stringify(body),
           signal: controller.signal,
         });
-        if (!res?.ok) return titles.size > 0 ? titles : null;
+        if (!res?.ok) return metaMap.size > 0 ? metaMap : null;
         data = await res.json();
       } finally {
         clearTimeout(timer);
@@ -155,17 +191,45 @@ export async function fetchConversationTitles({
           String(conv?.annotations?.title || '').trim() ||
           String(conv?.state?.summary || '').trim()
         ).slice(0, 120);
-        if (title) titles.set(id, title);
+        const projectId = String(conv?.metadata?.projectId || '').trim();
+        const projectName =
+          projectId === 'outside-of-project'
+            ? '未归属项目'
+            : projectId
+              ? projectNames.get(projectId.toLowerCase()) || projectId.slice(0, 8)
+              : '';
+        metaMap.set(id, {
+          title,
+          projectId,
+          projectName,
+          isArchived: Boolean(conv?.annotations?.archived),
+        });
       }
 
       const nextToken = String(data?.nextPageToken || '').trim();
       if (!nextToken || list.length === 0) break;
       pageToken = nextToken;
     }
-    return titles;
+    return metaMap;
   } catch {
-    return titles.size > 0 ? titles : null;
+    return metaMap.size > 0 ? metaMap : null;
   }
+}
+
+/**
+ * Fetches authoritative user-visible conversation titles from Antigravity's local
+ * `ConversationService/ListConversations` endpoint (`annotations.title`, falling
+ * back to `state.summary` when empty). Returns a lowercased-id -> title Map,
+ * or `null` if the local LS endpoint is unavailable or unreachable.
+ */
+export async function fetchConversationTitles(options = {}) {
+  const metaMap = await fetchConversationMeta(options);
+  if (!metaMap) return null;
+  const titles = new Map();
+  for (const [id, info] of metaMap.entries()) {
+    if (info?.title) titles.set(id, info.title);
+  }
+  return titles;
 }
 
 /**

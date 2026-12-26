@@ -102,6 +102,8 @@ test('normalizeTopbarPayload shapes sessions and config cleanly', () => {
           conversationId: 'conv-12345678',
           shortId: 'conv-123',
           title: '测试会话',
+          projectId: 'proj-agyfold',
+          projectName: 'agyfold',
           state: 'IDLE',
           totalInputTokens: 150000,
           cachedTokens: 80000,
@@ -122,6 +124,8 @@ test('normalizeTopbarPayload shapes sessions and config cleanly', () => {
   assert.equal(payload.config.cacheExpireAction, 'notify');
   assert.deepEqual(payload.history, []);
   assert.equal(payload.sessions.length, 1);
+  assert.equal(payload.sessions[0].projectId, 'proj-agyfold');
+  assert.equal(payload.sessions[0].projectName, 'agyfold');
   assert.equal(payload.sessions[0].queue.length, 1);
   assert.equal(payload.sessions[0].cacheAlertActive, true);
 });

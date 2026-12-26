@@ -5,6 +5,7 @@
     connected: false,
     focusOpen: new Set(),
     focusDrafts: new Map(),
+    collapsedProjects: new Set(),
     busyIds: new Set(),
     settingsOpen: false,
     cacheExpireAction: 'notify',
@@ -166,25 +167,48 @@
     }
   }
 
-  function renderSessions(sessions) {
-    els.tabSessionsCount.textContent = String(sessions.length);
-    if (els.sessionSummary) {
-      const queued = sessions.reduce((sum, s) => sum + (s.queue?.length || 0), 0);
-      els.sessionSummary.textContent = queued > 0 ? `${sessions.length} 会话 · ${queued} 排队` : `${sessions.length} 个会话`;
-    }
-    if (!sessions.length) {
-      els.sessionList.textContent = '';
-      els.sessionList.append(el('div', 'empty-state', '暂无活跃会话'));
-      return;
-    }
-
-    // Preserve active focus input cursor if user is typing
-    const activeEl = document.activeElement;
-    const focusedInputId = activeEl?.dataset?.focusInputFor || '';
-    const selStart = activeEl?.selectionStart ?? null;
-
-    const frag = document.createDocumentFragment();
+  function groupSessionsByProject(sessions) {
+    const rankSession = (s) => {
+      if (s.state === 'COMPACTING') return 5;
+      if (s.cacheAlertActive) return 4;
+      if (s.thresholdLevel === 'hard') return 3;
+      if ((s.queue?.length || 0) > 0) return 2;
+      if (s.thresholdLevel === 'soft') return 1;
+      return 0;
+    };
+    const bucketMap = new Map();
     for (const s of sessions) {
+      const projectId = String(s.projectId || '').trim();
+      const key = projectId || '__unassigned__';
+      let bucket = bucketMap.get(key);
+      if (!bucket) {
+        const label =
+          String(s.projectName || '').trim() ||
+          (projectId === 'outside-of-project' ? '未归属项目' : '未分类');
+        const kindRank =
+          projectId && projectId !== 'outside-of-project'
+            ? 2
+            : projectId === 'outside-of-project'
+              ? 1
+              : 0;
+        bucket = { key, label, kindRank, maxRank: 0, maxTime: 0, sessions: [] };
+        bucketMap.set(key, bucket);
+      }
+      bucket.sessions.push(s);
+      const r = rankSession(s);
+      if (r > bucket.maxRank) bucket.maxRank = r;
+      const t = Number(s.lastRequestAt || s.updatedAt || 0);
+      if (t > bucket.maxTime) bucket.maxTime = t;
+    }
+    return [...bucketMap.values()].sort((a, b) => {
+      if (b.maxRank !== a.maxRank) return b.maxRank - a.maxRank;
+      if (b.kindRank !== a.kindRank) return b.kindRank - a.kindRank;
+      if (b.maxTime !== a.maxTime) return b.maxTime - a.maxTime;
+      return a.label.localeCompare(b.label, 'zh-CN');
+    });
+  }
+
+  function renderSessionCard(s) {
       const card = el(
         'article',
         [
@@ -343,7 +367,68 @@
         card.append(qStrip);
       }
 
-      frag.append(card);
+      return card;
+  }
+
+  function renderSessions(sessions) {
+    els.tabSessionsCount.textContent = String(sessions.length);
+    if (els.sessionSummary) {
+      const queued = sessions.reduce((sum, s) => sum + (s.queue?.length || 0), 0);
+      els.sessionSummary.textContent = queued > 0 ? `${sessions.length} 会话 · ${queued} 排队` : `${sessions.length} 个会话`;
+    }
+    if (!sessions.length) {
+      els.sessionList.textContent = '';
+      els.sessionList.append(el('div', 'empty-state', '暂无活跃会话'));
+      return;
+    }
+
+    // Preserve active focus input cursor if user is typing
+    const activeEl = document.activeElement;
+    const focusedInputId = activeEl?.dataset?.focusInputFor || '';
+    const selStart = activeEl?.selectionStart ?? null;
+
+    const groups = groupSessionsByProject(sessions);
+    const frag = document.createDocumentFragment();
+    for (const g of groups) {
+      const collapsed = state.collapsedProjects.has(g.key);
+      const groupEl = el('section', 'project-group');
+      const headBtn = el('button', 'project-group-head');
+      headBtn.type = 'button';
+      headBtn.setAttribute('aria-expanded', String(!collapsed));
+      headBtn.onclick = () => {
+        if (state.collapsedProjects.has(g.key)) state.collapsedProjects.delete(g.key);
+        else state.collapsedProjects.add(g.key);
+        renderSessions(state.snapshot?.sessions || []);
+      };
+
+      const left = el('span', 'project-group-left');
+      left.innerHTML =
+        '<svg class="project-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>';
+      const nameEl = el('span', 'project-name', g.label);
+      nameEl.title = g.label;
+      left.append(nameEl);
+
+      if (g.sessions.some((s) => s.state === 'COMPACTING')) {
+        left.append(el('span', 'project-dot compacting'));
+      } else if (g.sessions.some((s) => s.thresholdLevel === 'hard')) {
+        left.append(el('span', 'project-dot danger'));
+      } else if (g.sessions.some((s) => s.cacheAlertActive || s.thresholdLevel === 'soft')) {
+        left.append(el('span', 'project-dot warn'));
+      } else if (g.sessions.some((s) => s.state === 'BUSY')) {
+        left.append(el('span', 'project-dot busy'));
+      }
+
+      headBtn.append(left, el('span', 'project-count', String(g.sessions.length)));
+      groupEl.append(headBtn);
+
+      if (!collapsed) {
+        const listEl = el('div', 'project-group-list');
+        for (const s of g.sessions) {
+          listEl.append(renderSessionCard(s));
+        }
+        groupEl.append(listEl);
+      }
+      frag.append(groupEl);
     }
 
     els.sessionList.textContent = '';

@@ -381,6 +381,8 @@ export function normalizeTopbarPayload(snapshot, bridge = {}) {
       shortId: String(s.shortId || String(s.conversationId || '').slice(0, 8)),
       product: String(s.product || 'desktop'),
       title: String(s.title || ''),
+      projectId: String(s.projectId || ''),
+      projectName: String(s.projectName || ''),
       state: String(s.state || 'IDLE'),
       compacted: Boolean(s.compacted),
       preCompactTokens: Number(s.preCompactTokens || 0),
@@ -397,6 +399,8 @@ export function normalizeTopbarPayload(snapshot, bridge = {}) {
       cacheStatus: String(s.cacheStatus || 'none'),
       cacheAlertActive: Boolean(s.cacheAlertActive),
       lastCompactCommand: String(s.lastCompactCommand || '/compact'),
+      lastRequestAt: Number(s.lastRequestAt || 0),
+      updatedAt: Number(s.updatedAt || 0),
       queue: Array.isArray(s.queue)
         ? s.queue.map((q) => ({
             id: String(q.id || ''),

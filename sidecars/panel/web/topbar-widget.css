@@ -530,9 +530,98 @@
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
   flex: 1;
   min-height: 0;
+}
+
+.project-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.project-group-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 3px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--af-muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.project-group-head:hover {
+  background: var(--af-subtle);
+  color: var(--af-text);
+}
+
+.project-group-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.project-chevron {
+  flex-shrink: 0;
+  transition: transform 0.14s ease;
+}
+
+.project-group-head[aria-expanded="false"] .project-chevron {
+  transform: rotate(-90deg);
+}
+
+.project-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--af-text-sec);
+}
+
+.project-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.project-dot.busy {
+  background: var(--af-accent);
+}
+
+.project-dot.warn {
+  background: var(--af-warn);
+}
+
+.project-dot.danger {
+  background: var(--af-danger);
+}
+
+.project-dot.compacting {
+  background: var(--af-compact);
+}
+
+.project-count {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--af-muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.project-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .card {

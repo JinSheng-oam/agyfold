@@ -1,8 +1,13 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   dispatchNativeCompactViaLsRpc,
+  fetchConversationMeta,
   fetchConversationTitles,
+  loadProjectNames,
   resolveLsEndpoint,
 } from '../sidecars/panel/lib/dispatcher.mjs';
 
@@ -163,4 +168,62 @@ test('fetchConversationTitles prefers annotations.title, falls back to state.sum
     }),
     null
   );
+});
+
+test('loadProjectNames and fetchConversationMeta resolve real project names and outside-of-project fallback', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agyfold-proj-'));
+  try {
+    const projectsDir = join(dir, 'config', 'projects');
+    mkdirSync(projectsDir, { recursive: true });
+    writeFileSync(
+      join(projectsDir, 'p1.json'),
+      JSON.stringify({ id: 'Proj-AAA', name: 'agyfold' }),
+      'utf8'
+    );
+    writeFileSync(join(projectsDir, 'bad.json'), '{not-json', 'utf8');
+
+    const names = loadProjectNames({ geminiDir: dir });
+    assert.equal(names.get('proj-aaa'), 'agyfold');
+
+    const meta = await fetchConversationMeta({
+      geminiDir: dir,
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:4321', ANTIGRAVITY_CSRF_TOKEN: 'secret' },
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({
+          conversations: [
+            {
+              id: 'c1',
+              metadata: { projectId: 'proj-aaa' },
+              annotations: { title: 'Main Conv' },
+              state: {},
+            },
+            {
+              id: 'c2',
+              metadata: { projectId: 'outside-of-project' },
+              annotations: { title: 'Standalone' },
+              state: {},
+            },
+            {
+              id: 'c3',
+              metadata: { projectId: 'unknown-123456' },
+              annotations: { title: 'Other' },
+              state: {},
+            },
+          ],
+        }),
+      }),
+    });
+
+    assert.deepEqual(meta.get('c1'), {
+      title: 'Main Conv',
+      projectId: 'proj-aaa',
+      projectName: 'agyfold',
+      isArchived: false,
+    });
+    assert.equal(meta.get('c2').projectName, '未归属项目');
+    assert.equal(meta.get('c3').projectName, 'unknown-');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

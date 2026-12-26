@@ -81,6 +81,7 @@ function mountAgyFoldTopbar(config) {
     },
     focusOpen: new Set(),
     focusDrafts: new Map(),
+    collapsedProjects: new Set(),
     dockKind: 'fixed',
     lastPopSig: '',
   };
@@ -560,8 +561,48 @@ function mountAgyFoldTopbar(config) {
       return;
     }
 
-    refs.body.innerHTML = st.sessions
-      .map((s) => {
+    const groupSessionsByProject = (sessions) => {
+      const rankSession = (s) => {
+        if (s.state === 'COMPACTING') return 5;
+        if (s.cacheAlertActive) return 4;
+        if (s.thresholdLevel === 'hard') return 3;
+        if ((s.queue?.length || 0) > 0) return 2;
+        if (s.thresholdLevel === 'soft') return 1;
+        return 0;
+      };
+      const bucketMap = new Map();
+      for (const s of sessions) {
+        const projectId = String(s.projectId || '').trim();
+        const key = projectId || '__unassigned__';
+        let bucket = bucketMap.get(key);
+        if (!bucket) {
+          const label =
+            String(s.projectName || '').trim() ||
+            (projectId === 'outside-of-project' ? '未归属项目' : '未分类');
+          const kindRank =
+            projectId && projectId !== 'outside-of-project'
+              ? 2
+              : projectId === 'outside-of-project'
+                ? 1
+                : 0;
+          bucket = { key, label, kindRank, maxRank: 0, maxTime: 0, sessions: [] };
+          bucketMap.set(key, bucket);
+        }
+        bucket.sessions.push(s);
+        const r = rankSession(s);
+        if (r > bucket.maxRank) bucket.maxRank = r;
+        const t = Number(s.lastRequestAt || s.updatedAt || 0);
+        if (t > bucket.maxTime) bucket.maxTime = t;
+      }
+      return [...bucketMap.values()].sort((a, b) => {
+        if (b.maxRank !== a.maxRank) return b.maxRank - a.maxRank;
+        if (b.kindRank !== a.kindRank) return b.kindRank - a.kindRank;
+        if (b.maxTime !== a.maxTime) return b.maxTime - a.maxTime;
+        return a.label.localeCompare(b.label, 'zh-CN');
+      });
+    };
+
+    const renderCardHtml = (s) => {
         const cacheTxt = s.compacted
           ? '已压缩 · 下轮刷新'
           : s.cachedTokens > 0
@@ -639,6 +680,38 @@ function mountAgyFoldTopbar(config) {
             ${focusRow}
             ${queueHtml}
           </div>
+        `;
+    };
+
+    const groups = groupSessionsByProject(st.sessions);
+    refs.body.innerHTML = groups
+      .map((g) => {
+        const collapsed = st.collapsedProjects.has(g.key);
+        const dotCls = g.sessions.some((s) => s.state === 'COMPACTING')
+          ? 'compacting'
+          : g.sessions.some((s) => s.thresholdLevel === 'hard')
+            ? 'danger'
+            : g.sessions.some((s) => s.cacheAlertActive || s.thresholdLevel === 'soft')
+              ? 'warn'
+              : g.sessions.some((s) => s.state === 'BUSY')
+                ? 'busy'
+                : '';
+        const dotHtml = dotCls ? `<span class="project-dot ${dotCls}"></span>` : '';
+        const bodyHtml = collapsed
+          ? ''
+          : `<div class="project-group-list">${g.sessions.map(renderCardHtml).join('')}</div>`;
+        return `
+          <section class="project-group">
+            <button class="project-group-head" type="button" data-toggle-project="${esc(g.key)}" aria-expanded="${!collapsed}">
+              <span class="project-group-left">
+                <svg class="project-chevron" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+                <span class="project-name" title="${esc(g.label)}">${esc(g.label)}</span>
+                ${dotHtml}
+              </span>
+              <span class="project-count">${g.sessions.length}</span>
+            </button>
+            ${bodyHtml}
+          </section>
         `;
       })
       .join('');
@@ -901,6 +974,13 @@ function mountAgyFoldTopbar(config) {
       } catch (err) {
         setBanner(err.message, 'error');
       }
+      return;
+    }
+    if (btn.dataset.toggleProject) {
+      const key = btn.dataset.toggleProject;
+      if (st.collapsedProjects.has(key)) st.collapsedProjects.delete(key);
+      else st.collapsedProjects.add(key);
+      renderPopover();
       return;
     }
     if (btn.dataset.focusToggle) {
