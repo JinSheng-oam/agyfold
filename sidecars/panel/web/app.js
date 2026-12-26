@@ -1,11 +1,16 @@
 (() => {
+  const S = globalThis.AgyFoldShared;
+
   const state = {
     tab: 'sessions',
     snapshot: null,
     connected: false,
+    searchQuery: '',
+    filterMode: 'all', // 'all' | 'warn' | 'queued'
     focusOpen: new Set(),
     focusDrafts: new Map(),
-    collapsedProjects: new Set(),
+    overrideOpen: new Set(),
+    collapsedProjects: S.readCollapsedProjects(),
     busyIds: new Set(),
     settingsOpen: false,
     cacheExpireAction: 'notify',
@@ -30,8 +35,12 @@
     sessionsView: document.getElementById('sessions-view'),
     historyView: document.getElementById('history-view'),
     sessionList: document.getElementById('session-list'),
+    sessionSearch: document.getElementById('session-search'),
+    sessionFilterSeg: document.getElementById('session-filter-seg'),
     historyList: document.getElementById('history-list'),
+    historyStats: document.getElementById('history-stats'),
     historySummary: document.getElementById('history-summary'),
+    cleanupHistoryBtn: document.getElementById('cleanup-history-btn'),
     clearHistoryBtn: document.getElementById('clear-history-btn'),
     cfgSoft: document.getElementById('cfg-soft'),
     cfgHard: document.getElementById('cfg-hard'),
@@ -47,19 +56,9 @@
     saveSettingsBtn: document.getElementById('save-settings-btn'),
   };
 
-  function fmtK(num) {
-    const n = Number(num) || 0;
-    if (n >= 100000) return `${Math.round(n / 1000)}K`;
-    if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
-    return `${n}`;
-  }
-
-  function fmtTime(ts) {
-    if (!ts) return '';
-    const d = new Date(ts);
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-  }
+  const fmtK = S.fmtK;
+  const fmtTime = S.fmtTime;
+  const groupSessionsByProject = S.groupSessionsByProject;
 
   function setConnStatus(mode) {
     state.connected = mode === 'online';
@@ -167,51 +166,6 @@
     }
   }
 
-  function groupSessionsByProject(sessions) {
-    const rankSession = (s) => {
-      if (s.state === 'COMPACTING') return 5;
-      if (s.cacheAlertActive) return 4;
-      if ((s.queue?.length || 0) > 0) return 3;
-      if (s.thresholdLevel === 'hard') return 2;
-      if (s.thresholdLevel === 'soft') return 1;
-      return 0;
-    };
-    const isUrgent = (rank) => rank >= 3;
-    const bucketMap = new Map();
-    for (const s of sessions) {
-      const projectId = String(s.projectId || '').trim();
-      const key = projectId || '__unassigned__';
-      let bucket = bucketMap.get(key);
-      if (!bucket) {
-        const label =
-          String(s.projectName || '').trim() ||
-          (projectId === 'outside-of-project' ? '未归属项目' : '未分类');
-        const kindRank =
-          projectId && projectId !== 'outside-of-project'
-            ? 2
-            : projectId === 'outside-of-project'
-              ? 1
-              : 0;
-        bucket = { key, label, kindRank, maxRank: 0, maxTime: 0, sessions: [] };
-        bucketMap.set(key, bucket);
-      }
-      bucket.sessions.push(s);
-      const r = rankSession(s);
-      if (r > bucket.maxRank) bucket.maxRank = r;
-      const t = Number(s.lastRequestAt || s.updatedAt || 0);
-      if (t > bucket.maxTime) bucket.maxTime = t;
-    }
-    return [...bucketMap.values()].sort((a, b) => {
-      const ua = isUrgent(a.maxRank) ? 1 : 0;
-      const ub = isUrgent(b.maxRank) ? 1 : 0;
-      if (ub !== ua) return ub - ua;
-      if (b.kindRank !== a.kindRank) return b.kindRank - a.kindRank;
-      if (b.maxRank !== a.maxRank) return b.maxRank - a.maxRank;
-      if (b.maxTime !== a.maxTime) return b.maxTime - a.maxTime;
-      return a.label.localeCompare(b.label, 'zh-CN');
-    });
-  }
-
   function renderSessionCard(s) {
       const card = el(
         'article',
@@ -230,12 +184,15 @@
       const titleWrap = el('div', 'card-title-wrap');
       titleWrap.append(el('span', `state-dot ${s.state}`));
       const titleText = s.title || s.shortId;
-      const titleEl = el('span', 'session-title', titleText);
-      titleEl.title = `${titleText} (${s.conversationId})`;
+      const titleEl = el('button', 'session-title-btn', titleText);
+      titleEl.type = 'button';
+      titleEl.title = `跳转会话：${titleText} (${s.conversationId})`;
+      titleEl.onclick = () => openConversation(s.conversationId);
       titleWrap.append(titleEl);
 
       const badges = el('div', 'card-badges');
       if (s.product === 'cli') badges.append(el('span', 'pill', 'CLI'));
+      if (s.hasOverride) badges.append(el('span', 'pill', s.autoCompact === false ? '手动' : '自定义'));
       if (s.compacted) badges.append(el('span', 'pill IDLE', '已压缩'));
       if (s.backoffActive) badges.append(el('span', 'pill warn', `熔断 #${s.backoffLevel}`));
       badges.append(el('span', `pill ${s.state}`, s.state));
@@ -310,6 +267,16 @@
         renderSessions(state.snapshot?.sessions || []);
       };
 
+      const overrideBtn = el('button', 'btn btn-icon-sm', '调');
+      overrideBtn.type = 'button';
+      overrideBtn.title = '单会话阈值与自动策略覆盖';
+      overrideBtn.setAttribute('aria-label', '单会话阈值与自动策略覆盖');
+      overrideBtn.onclick = () => {
+        if (state.overrideOpen.has(s.conversationId)) state.overrideOpen.delete(s.conversationId);
+        else state.overrideOpen.add(s.conversationId);
+        renderSessions(state.snapshot?.sessions || []);
+      };
+
       const copyBtn = el('button', 'btn btn-icon-sm');
       copyBtn.type = 'button';
       copyBtn.title = `复制 ${s.lastCompactCommand || '/compact'}`;
@@ -318,7 +285,7 @@
         '<svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.5"/><path d="M3 10.5V4a1 1 0 0 1 1-1h6.5"/></svg>';
       copyBtn.onclick = () => copyCommand(s.lastCompactCommand || '/compact');
 
-      actions.append(primaryBtn, focusBtn, copyBtn);
+      actions.append(primaryBtn, focusBtn, overrideBtn, copyBtn);
 
       if (s.state === 'COMPACTING' || s.backoffActive) {
         const resetBtn = el('button', 'btn btn-icon-sm');
@@ -332,6 +299,79 @@
         actions.append(resetBtn);
       }
       card.append(actions);
+
+      // Inline dispatch skip/error note
+      if (s.lastDispatch && !s.lastDispatch.ok && s.lastDispatch.reason) {
+        const reasonTxt = S.formatDispatchReason(s.lastDispatch.reason);
+        card.append(el('div', 'dispatch-note', `调度跳过：${reasonTxt}`));
+      }
+
+      // Per-session threshold / auto-compact override panel
+      if (state.overrideOpen.has(s.conversationId)) {
+        const panel = el('form', 'override-panel');
+        const grid = el('div', 'override-grid');
+
+        const softField = el('label', 'field');
+        softField.append(el('span', 'field-label', '软阈值 (K)'));
+        const softInput = el('input', 'input');
+        softInput.type = 'number';
+        softInput.min = '1';
+        softInput.max = '5000';
+        softInput.step = '1';
+        softInput.value = String(Math.round((s.softThreshold || 180000) / 1000));
+        softField.append(softInput);
+
+        const hardField = el('label', 'field');
+        hardField.append(el('span', 'field-label', '硬阈值 (K)'));
+        const hardInput = el('input', 'input');
+        hardInput.type = 'number';
+        hardInput.min = '1';
+        hardInput.max = '5000';
+        hardInput.step = '1';
+        hardInput.value = String(Math.round((s.hardThreshold || 220000) / 1000));
+        hardField.append(hardInput);
+        grid.append(softField, hardField);
+
+        const autoRow = el('label', 'override-row');
+        autoRow.append(el('span', '', '允许自动压缩（硬阈值/缓存）'));
+        const autoChk = el('input');
+        autoChk.type = 'checkbox';
+        autoChk.checked = s.autoCompact !== false;
+        autoRow.append(autoChk);
+
+        const cacheRow = el('label', 'override-row');
+        cacheRow.append(el('span', '', '缓存过期动作'));
+        const cacheSel = el('select', 'input');
+        cacheSel.style.width = 'auto';
+        cacheSel.style.height = '24px';
+        cacheSel.innerHTML =
+          '<option value="notify">仅通知</option><option value="compact">自动压缩</option>';
+        cacheSel.value = s.cacheExpireAction === 'compact' ? 'compact' : 'notify';
+        cacheRow.append(cacheSel);
+
+        const actRow = el('div', 'override-actions');
+        if (s.hasOverride) {
+          const resetOv = el('button', 'btn btn-sm', '恢复全局');
+          resetOv.type = 'button';
+          resetOv.onclick = () => saveSessionOverride(s.conversationId, { reset: true });
+          actRow.append(resetOv);
+        }
+        const saveOv = el('button', 'btn btn-primary btn-sm', '应用');
+        saveOv.type = 'submit';
+        actRow.append(saveOv);
+
+        panel.onsubmit = async (e) => {
+          e.preventDefault();
+          await saveSessionOverride(s.conversationId, {
+            softThreshold: Number(softInput.value) * 1000,
+            hardThreshold: Number(hardInput.value) * 1000,
+            autoCompact: autoChk.checked,
+            cacheExpireAction: cacheSel.value,
+          });
+        };
+        panel.append(grid, autoRow, cacheRow, actRow);
+        card.append(panel);
+      }
 
       // Optional focus input
       if (state.focusOpen.has(s.conversationId)) {
@@ -376,13 +416,19 @@
 
   function renderSessions(sessions) {
     els.tabSessionsCount.textContent = String(sessions.length);
+    const filtered = S.filterSessions(sessions, {
+      query: state.searchQuery,
+      filterMode: state.filterMode,
+    });
     if (els.sessionSummary) {
       const queued = sessions.reduce((sum, s) => sum + (s.queue?.length || 0), 0);
       els.sessionSummary.textContent = queued > 0 ? `${sessions.length} 会话 · ${queued} 排队` : `${sessions.length} 个会话`;
     }
-    if (!sessions.length) {
+    if (!filtered.length) {
       els.sessionList.textContent = '';
-      els.sessionList.append(el('div', 'empty-state', '暂无活跃会话'));
+      els.sessionList.append(
+        el('div', 'empty-state', sessions.length ? '没有匹配的会话' : '暂无活跃会话')
+      );
       return;
     }
 
@@ -391,7 +437,7 @@
     const focusedInputId = activeEl?.dataset?.focusInputFor || '';
     const selStart = activeEl?.selectionStart ?? null;
 
-    const groups = groupSessionsByProject(sessions);
+    const groups = groupSessionsByProject(filtered);
     const frag = document.createDocumentFragment();
     for (const g of groups) {
       const collapsed = state.collapsedProjects.has(g.key);
@@ -402,6 +448,7 @@
       headBtn.onclick = () => {
         if (state.collapsedProjects.has(g.key)) state.collapsedProjects.delete(g.key);
         else state.collapsedProjects.add(g.key);
+        S.writeCollapsedProjects(state.collapsedProjects);
         renderSessions(state.snapshot?.sessions || []);
       };
 
@@ -449,12 +496,23 @@
     }
   }
 
-  function renderHistory(history) {
+  function renderHistory(history, stats) {
     const count = history.length;
     els.tabHistoryCount.textContent = String(count);
     els.tabHistoryCount.hidden = count === 0;
     els.historySummary.textContent = `${count} 条记录`;
     els.clearHistoryBtn.hidden = count === 0;
+    if (els.cleanupHistoryBtn) els.cleanupHistoryBtn.hidden = count === 0;
+
+    const st = stats || S.computeHistoryStats(history);
+    if (els.historyStats) {
+      if (count > 0 && st.measuredCount > 0) {
+        els.historyStats.hidden = false;
+        els.historyStats.textContent = `累计 ${st.totalCompactions} 次 · 节省 ${fmtK(st.totalSavedTokens)} · 均值 -${st.avgSavedRatio}%`;
+      } else {
+        els.historyStats.hidden = true;
+      }
+    }
 
     if (!count) {
       els.historyList.textContent = '';
@@ -474,7 +532,10 @@
     for (const h of history) {
       const item = el('div', 'history-item');
       const top = el('div', 'history-top');
-      top.append(el('span', 'history-title', h.title || h.conversationId.slice(0, 8)));
+      const titleWrap = el('div', 'history-title-wrap');
+      titleWrap.append(el('span', 'history-title', h.title || h.conversationId.slice(0, 8)));
+      if (h.projectName) titleWrap.append(el('span', 'pill', h.projectName));
+      top.append(titleWrap);
       const [label, cls] = statusLabel[h.status] || ['完成', ''];
       top.append(el('span', `pill ${cls}`, label));
       item.append(top);
@@ -505,7 +566,29 @@
       fillSettingsForm(snap.config);
     }
     renderSessions(snap.sessions || []);
-    renderHistory(snap.history || []);
+    renderHistory(snap.history || [], snap.historyStats);
+  }
+
+  async function saveSessionOverride(conversationId, patch) {
+    try {
+      const res = await api('POST', '/api/session/override', { conversationId, ...patch });
+      state.overrideOpen.delete(conversationId);
+      if (res.snapshot) applySnapshot(res.snapshot);
+      showBanner(patch.reset ? '已恢复全局策略' : '已保存单会话策略', 'ok', 2500);
+    } catch (err) {
+      showBanner(err.message, 'error', 4000);
+    }
+  }
+
+  async function openConversation(conversationId) {
+    try {
+      const res = await api('POST', '/api/session/open', { conversationId });
+      if (!res.ok) {
+        showBanner(`未能在主窗口切换会话（${res.reason || '不可用'}）`, 'warn', 3000);
+      }
+    } catch (err) {
+      showBanner(err.message, 'error', 3000);
+    }
   }
 
   async function enqueueSession(conversationId, focus, source) {
@@ -648,12 +731,46 @@
       }
     });
 
+    if (els.sessionSearch) {
+      els.sessionSearch.addEventListener('input', (e) => {
+        state.searchQuery = e.target.value;
+        renderSessions(state.snapshot?.sessions || []);
+      });
+    }
+
+    if (els.sessionFilterSeg) {
+      els.sessionFilterSeg.addEventListener('click', (e) => {
+        const btn = e.target.closest('.seg-btn');
+        if (!btn) return;
+        state.filterMode = btn.dataset.filter || 'all';
+        for (const b of els.sessionFilterSeg.querySelectorAll('.seg-btn')) {
+          const active = b === btn;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-selected', String(active));
+        }
+        renderSessions(state.snapshot?.sessions || []);
+      });
+    }
+
+    if (els.cleanupHistoryBtn) {
+      els.cleanupHistoryBtn.addEventListener('click', async () => {
+        try {
+          const res = await api('POST', '/api/history/cleanup', { removeAnomalies: true });
+          if (res.snapshot) applySnapshot(res.snapshot);
+          showBanner(res.removed > 0 ? `已清理 ${res.removed} 条重复/异常记录` : '没有可清理的异常记录', 'ok', 2800);
+        } catch (err) {
+          showBanner(err.message, 'error', 4000);
+        }
+      });
+    }
+
     els.clearHistoryBtn.addEventListener('click', async () => {
       try {
         await api('POST', '/api/history/clear');
         if (state.snapshot) {
           state.snapshot.history = [];
-          renderHistory([]);
+          state.snapshot.historyStats = S.computeHistoryStats([]);
+          renderHistory([], state.snapshot.historyStats);
         }
       } catch (err) {
         showBanner(err.message, 'error', 4000);

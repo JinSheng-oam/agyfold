@@ -15,6 +15,7 @@ import {
 import { sendDesktopNotification } from './lib/notifier.mjs';
 import { SessionQueueManager, usesNativeDispatch } from './lib/queue-manager.mjs';
 import {
+  focusConversationInDesktop,
   startTopbarLoop,
   stopBridgeServer,
   stopTopbarLoop,
@@ -85,9 +86,11 @@ function jsonPayload(data, status = 200) {
 function renderIndexHtml({ standalone = false } = {}) {
   const html = readWebAsset('index.html');
   const css = readWebAsset('styles.css');
+  const sharedJs = readWebAsset('shared.js').replace(/<\/script>/gi, '<\\/script>');
   const js = readWebAsset('app.js').replace(/<\/script>/gi, '<\\/script>');
   let out = html
     .replace('<link rel="stylesheet" href="/styles.css">', `<style>\n${css}\n</style>`)
+    .replace('<script src="/shared.js"></script>', `<script>\n${sharedJs}\n</script>`)
     .replace('<script src="/app.js"></script>', `<script>\n${js}\n</script>`);
   if (standalone) {
     out = out.replace('<script src="/preload.js"></script>', '');
@@ -223,6 +226,9 @@ export function createAgyFoldRuntime({
       method: result?.method || '',
     });
     if (recentDispatchEvents.length > 20) recentDispatchEvents.length = 20;
+    if (conversationId) {
+      manager.setLastDispatch(conversationId, result?.ok ? null : result);
+    }
   }
 
   async function tryDispatchHead(conversationId, { ignoreCooldown = false } = {}) {
@@ -470,18 +476,50 @@ export function createAgyFoldRuntime({
       if (pathname === '/api/queue/cancel' && method === 'POST') {
         const targetId = manager.resolveConversationId(body?.conversationId);
         const res = manager.cancelTask(targetId, body?.taskId);
+        if (res.ok) manager.setLastDispatch(targetId, null);
         return jsonPayload({ ...res, snapshot: manager.getSnapshot() }, res.ok ? 200 : 404);
       }
 
       if (pathname === '/api/session/reset' && method === 'POST') {
         const targetId = manager.resolveConversationId(body?.conversationId);
         const res = manager.resetSession(targetId);
+        if (res.ok) manager.setLastDispatch(targetId, null);
         return jsonPayload({ ...res, snapshot: manager.getSnapshot() }, res.ok ? 200 : 404);
+      }
+
+      if (pathname === '/api/session/override' && method === 'POST') {
+        const targetId = manager.resolveConversationId(body?.conversationId);
+        if (!targetId) {
+          return jsonPayload({ ok: false, error: '未找到目标会话。' }, 400);
+        }
+        const nextCfg = manager.setSessionOverride(targetId, body || {});
+        if (nextCfg) saveConfig({ sessionOverrides: nextCfg.sessionOverrides }, manager.getConfig(), configPath);
+        return jsonPayload({ ok: true, config: manager.getConfig(), snapshot: manager.getSnapshot() });
+      }
+
+      if (pathname === '/api/session/open' && method === 'POST') {
+        const targetId = manager.resolveConversationId(body?.conversationId);
+        if (!targetId) {
+          return jsonPayload({ ok: false, error: '未找到目标会话。' }, 400);
+        }
+        const navRes = await focusConversationInDesktop(targetId);
+        return jsonPayload({ ok: Boolean(navRes?.ok), conversationId: targetId, reason: navRes?.reason || '' });
       }
 
       if (pathname === '/api/history/clear' && method === 'POST') {
         manager.clearHistory();
-        return jsonPayload({ ok: true, history: [] });
+        return jsonPayload({ ok: true, history: [], historyStats: manager.computeHistoryStats() });
+      }
+
+      if (pathname === '/api/history/cleanup' && method === 'POST') {
+        const res = manager.cleanupHistory({ removeAnomalies: body?.removeAnomalies !== false });
+        return jsonPayload({
+          ok: true,
+          removed: res.removed,
+          history: res.history,
+          historyStats: manager.computeHistoryStats(),
+          snapshot: manager.getSnapshot(),
+        });
       }
 
       if (pathname === '/api/topbar' && method === 'POST') {
@@ -677,6 +715,11 @@ export function createAgyFoldRuntime({
         res.end(readWebAsset('styles.css'));
         return;
       }
+      if (pathname === '/shared.js') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', ...NO_STORE_HEADERS });
+        res.end(readWebAsset('shared.js'));
+        return;
+      }
       if (pathname === '/app.js') {
         res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', ...NO_STORE_HEADERS });
         res.end(readWebAsset('app.js'));
@@ -743,7 +786,10 @@ const ROUTES = [
   { path: '/api/queue', method: 'POST' },
   { path: '/api/queue/cancel', method: 'POST' },
   { path: '/api/session/reset', method: 'POST' },
+  { path: '/api/session/override', method: 'POST' },
+  { path: '/api/session/open', method: 'POST' },
   { path: '/api/history/clear', method: 'POST' },
+  { path: '/api/history/cleanup', method: 'POST' },
   { path: '/api/topbar', method: 'POST' },
   { path: '/api/topbar-position', method: 'POST' },
   { path: '/api/reload', method: 'POST' },
@@ -775,6 +821,10 @@ async function startWithSidecarSdk() {
   }));
   app.page('/styles.css', () => new Response(readWebAsset('styles.css'), {
     contentType: 'text/css; charset=utf-8',
+    headers: NO_STORE_HEADERS,
+  }));
+  app.page('/shared.js', () => new Response(readWebAsset('shared.js'), {
+    contentType: 'application/javascript; charset=utf-8',
     headers: NO_STORE_HEADERS,
   }));
   app.page('/app.js', () => new Response(readWebAsset('app.js'), {

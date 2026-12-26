@@ -8,11 +8,27 @@
 
 ## 核心功能
 
-- **会话级 FIFO 压缩排队**：按 `conversationId` 隔离队列；支持 `/fold [保留重点]`、侧边栏一键排队及自动阈值入队。
-- **双阈值分级响应**：软阈值（默认 `180K`）提醒且带迟滞防抖；硬阈值（默认 `220K`）自动入队压缩。
+- **会话级 FIFO 压缩排队**：按 `conversationId` 隔离队列；支持顶栏/侧边栏按钮、输入框回车直达（`compact` / `fold` / `/fold [保留重点]`、忙碌时 `/compact [保留重点]`）及阈值/缓存自动入队。
+- **原生 `/compact` 调度**：默认通过宿主注入的本地回环 Connect RPC（`SendUserCascadeMessage`）直接下发原生 `/compact`（保留 `userConfig`/`userAgentSpec` 以保护 Prompt Cache 前缀），不可用时回退官方 `agentapi` CLI 或仅提醒模式。
+- **双阈值分级响应与单会话覆盖**：软阈值（默认 `180K`）提醒且带迟滞防抖；硬阈值（默认 `220K`）自动入队压缩；支持针对单个会话覆盖软/硬阈值、自动压缩开关与缓存过期动作。
 - **防死循环熔断**：单次压缩完成后水位仍 ≥ 有效硬阈值时，自动临时上浮 `15%`（`backoffRatio`），待水位回落至基准线以下后恢复。
-- **Cache TTL 双条件预警**：同时满足 `cachedTokens >= 50K`、`IDLE` 且剩余秒数进入预警区（默认 `300s` 窗口剩余 ≤ `60s`）时高亮倒计时并提醒。
-- **侧边栏控制台（浅色极简）**：基于 Antigravity `SIDECAR_UI_ENTRYPOINT_AUX_PANE`，实时展示会话状态、双阈值进度条、Cache 倒计时、待执行队列、聚焦备注、压缩审计历史与阈值热更新。
+- **Cache TTL 双条件预警与自动压缩**：同时满足 `cachedTokens >= 50K`、`IDLE` 且剩余秒数进入预警区（默认 `300s` 窗口剩余 ≤ `60s`）时高亮倒计时，可选择「仅通知」或「自动压缩」。
+- **真实标题、项目分类与子代理过滤**：从宿主 `ConversationService` 同步 `annotations.title`（回退 `state.summary`）和 `metadata.projectId`（读取 `~/.gemini/config/projects/*.json` 显示项目名）；自动识别并隐藏子代理会话（`parentConversationId` 非空），忽略 Windows `fs.watch` 误触发的超过 24 小时旧日志事件。
+- **侧边栏 & 顶栏双端控制台**：
+  - 浅/深色主题自适应（跟随宿主背景与 `prefers-color-scheme`）
+  - 搜索与状态筛选（`全部` / `预警` / `排队`）、项目折叠状态持久化（`localStorage`）
+  - 点击会话标题跳转对应会话，调度跳过/失败原因内联提示
+  - 历史记录含累计统计汇总（次数 / 节省 Token / 平均节省率）、项目标签与异常/重复清理
+
+## 输入框快捷指令
+
+在 Antigravity 桌面端输入框直接输入并回车（`topbar` 开启时自动拦截，不额外消耗 LLM Token）：
+
+| 输入 | 行为 |
+| :--- | :--- |
+| `compact` / `fold` | 空闲立即调度原生 `/compact`，忙碌时排队等待本轮结束 |
+| `/fold [保留重点]` | 始终拦截并带聚焦备注入队 |
+| `/compact [保留重点]` | 空闲直通宿主原生 `/compact`；忙碌/压缩中自动拦截并排队 |
 
 ## 目录结构
 
@@ -30,36 +46,29 @@ agyfold/
 │   ├── sidecar.json                # 侧边栏视图注册 (AUX_PANE)
 │   ├── main.mjs                    # Sidecar SDK + 127.0.0.1:47890 HTTP/SSE 服务
 │   ├── lib/
-│   │   ├── config.mjs              # %USERPROFILE%\.config\agyfold\config.json 与 history.json 原子读写
+│   │   ├── config.mjs              # %USERPROFILE%\.config\agyfold\{config,history}.json 原子读写与去重
+│   │   ├── dispatcher.mjs          # 原生 LS RPC / agentapi 调度与 ConversationService 元数据同步
 │   │   ├── transcript-parser.mjs   # 256KB 尾切、多格式 Token/Cache/CHECKPOINT 容错解析
 │   │   ├── watcher.mjs             # 递归监听 ~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain
-│   │   ├── queue-manager.mjs       # 状态机、FIFO 队列、阈值防抖、防死循环熔断与超时兜底
+│   │   ├── queue-manager.mjs       # 状态机、FIFO 队列、单会话覆盖、防死循环熔断与历史统计
+│   │   ├── topbar.mjs              # 流式停靠双 Shadow DOM 顶栏注入、热重绑与会话跳转
 │   │   └── notifier.mjs            # 可选 Windows 轻量 Toast 通知
-│   └── web/                        # 浅色极简侧边栏前端（无冗余说明）
+│   └── web/
+│       ├── shared.js               # 侧边栏与顶栏共享工具（分组、筛选、统计、原因文案、主题/折叠持久化）
+│       ├── index.html / styles.css / app.js
+│       └── topbar-widget.css / topbar-widget.js
 └── tests/                          # Node.js 内置单元测试与 HTTP 集成测试
 ```
 
-## Phase 0 实测字段契约
-
-在本地 Antigravity Desktop 与 CLI 环境中实测确认：
-
-- 会话路径：`~/.gemini/{antigravity,antigravity-cli}/brain/<conversationId>/.system_generated/logs/transcript.jsonl`
-- 原生 `PLANNER_RESPONSE` 字段：
-  - `input_tokens` 为**未缓存**输入 Token
-  - `cache_read_tokens` 为缓存命中 Token
-  - **上下文总输入** = `input_tokens + cache_read_tokens`（同时兼容 Gemini `usageMetadata` 与 Claude `usage`）
-- 压缩完成标记：`type === "CHECKPOINT"`
-- Hook 注入兼容性：若部分宿主版本不展开 `injectSteps: [{ userMessage: "/compact ..." }]`，可在侧边栏设置将触发方式切换为「仅提醒」，或点击卡片上的复制按钮手动粘贴 `/compact`。
-
 ## 默认配置
 
-持久化位置：`%USERPROFILE%\.config\agyfold\config.json`（侧边栏保存即热生效）：
+持久化位置：`%USERPROFILE%\.config\agyfold\config.json`（侧边栏 / 顶栏设置保存即热生效）：
 
 | 配置项 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `port` | `47890` | Sidecar 本地控制与 SSE 端口（仅绑定 `127.0.0.1`） |
-| `softThreshold` | `180000` | 软阈值（Tokens） |
-| `hardThreshold` | `220000` | 硬阈值（Tokens） |
+| `softThreshold` | `180000` | 全局软阈值（Tokens） |
+| `hardThreshold` | `220000` | 全局硬阈值（Tokens） |
 | `backoffRatio` | `1.15` | 熔断上浮倍率 |
 | `cacheTtlSec` | `300` | Prompt Cache 滑动有效期（秒） |
 | `cacheWarnAheadSec` | `60` | 过期前触发提醒/自动压缩的剩余秒数 |
@@ -67,8 +76,11 @@ agyfold/
 | `cacheExpireAction` | `notify` | `notify`（仅通知）或 `compact`（自动压缩） |
 | `compactingTimeoutSec` | `90` | `COMPACTING` 最大锁定兜底时间（秒） |
 | `hookWaitTimeoutMs` | `20000` | `PreInvocation` 阻塞等待上限（严格低于 `hooks.json` 的 `25s`） |
-| `injectMode` | `userMessage` | `userMessage`（自动注入）或 `notify`（仅提醒） |
+| `dispatchMode` | `auto` | `auto`（LS RPC 优先）、`lsRpc`、`agentapi`、`hook`、`notify` |
+| `injectMode` | `userMessage` | 兼容字段：`userMessage` 或 `notify` |
 | `enableDesktopNotify` | `true` | Windows 桌面通知开关 |
+| `showTopbar` | `false` | 是否在 Antigravity 顶栏显示 AgyFold 快捷胶囊 |
+| `sessionOverrides` | `{}` | 单会话阈值与自动策略覆盖表 |
 
 ## 安装与验证
 
@@ -87,5 +99,7 @@ npm run dev
 ## 安全与兜底
 
 - 控制服务仅监听 `127.0.0.1`，严格校验 `Host`、`Origin` 与 `Sec-Fetch-Site`。
+- 顶栏桥接端口随机绑定回环地址并使用常量时间令牌校验（`X-AgyFold-Token`）。
+- 宿主 RPC 与 `ConversationService` 调用仅允许回环地址（`127.0.0.1` / `localhost` / `[::1]`）。
 - Hook 门控超时上限严格低于 `hooks.json` 声明超时，任何异常返回 `{}` 并以 `0` 退出。
-- `COMPACTING` 状态内置 `90s` 自动解锁兜底，侧边栏同时提供单会话强制重置按钮。
+- `COMPACTING` 状态内置 `90s` 自动解锁兜底，侧边栏与顶栏同时提供单会话强制重置按钮。

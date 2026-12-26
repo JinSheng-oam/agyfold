@@ -5,9 +5,11 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   DEFAULT_CONFIG,
+  dedupeHistory,
   loadConfig,
   loadHistory,
   normalizeConfig,
+  normalizeSessionOverrides,
   saveConfig,
   saveHistory,
 } from '../sidecars/panel/lib/config.mjs';
@@ -80,4 +82,27 @@ test('saveHistory computes savedTokens and savedRatio accurately', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('normalizeSessionOverrides and dedupeHistory enforce bounds and remove anomalies/duplicates', () => {
+  const ov = normalizeSessionOverrides({
+    'conv-1': { softThreshold: 200000, hardThreshold: 150000, autoCompact: false, cacheExpireAction: 'compact' },
+    'conv-empty': { cacheExpireAction: 'invalid' },
+  });
+  assert.deepEqual(ov, {
+    'conv-1': { softThreshold: 200000, hardThreshold: 200000, autoCompact: false, cacheExpireAction: 'compact' },
+  });
+
+  const cleaned = dedupeHistory(
+    [
+      { conversationId: 'c1', source: 'detected', startedAt: 1000, beforeTokens: 0, afterTokens: 40000, title: '' },
+      { conversationId: 'c2', source: 'detected', startedAt: 2000, beforeTokens: 200000, afterTokens: 40000, title: 'Main' },
+      { conversationId: 'c2', source: 'detected', startedAt: 2000, beforeTokens: 200000, afterTokens: 40000, title: 'Main' },
+      { conversationId: 'c3', source: 'manual', startedAt: 3000, beforeTokens: 180000, afterTokens: 36000, title: 'Manual' },
+    ],
+    { removeAnomalies: true }
+  );
+  assert.equal(cleaned.length, 2);
+  assert.equal(cleaned[0].conversationId, 'c2');
+  assert.equal(cleaned[1].conversationId, 'c3');
 });

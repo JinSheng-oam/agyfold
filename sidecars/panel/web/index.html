@@ -188,21 +188,40 @@
         </label>
       </div>
       <section id="sessions-view" class="view-pane">
+        <div class="filter-bar">
+          <input
+            id="session-search"
+            class="input filter-input"
+            type="search"
+            placeholder="搜索标题 / 项目"
+            aria-label="搜索会话"
+          />
+          <div id="session-filter-seg" class="segmented filter-seg" role="tablist" aria-label="状态筛选">
+            <button class="seg-btn active" type="button" data-filter="all" aria-selected="true">全部</button>
+            <button class="seg-btn" type="button" data-filter="warn" aria-selected="false">预警</button>
+            <button class="seg-btn" type="button" data-filter="queued" aria-selected="false">排队</button>
+          </div>
+        </div>
         <div id="session-list" class="session-list">
           <div class="empty-state">正在连接 Sidecar…</div>
         </div>
       </section>
 
       <section id="history-view" class="view-pane" hidden>
+        <div id="history-stats" class="history-stats" hidden></div>
         <div class="history-header">
           <span id="history-summary" class="history-summary">0 条记录</span>
-          <button id="clear-history-btn" class="btn-ghost-xs" type="button" hidden>清空</button>
+          <div class="history-actions">
+            <button id="cleanup-history-btn" class="btn-ghost-xs" type="button" title="移除重复与空异常记录" hidden>清理异常</button>
+            <button id="clear-history-btn" class="btn-ghost-xs" type="button" hidden>清空</button>
+          </div>
         </div>
         <div id="history-list" class="history-list"></div>
       </section>
     </main>
   </div>
 
+  <script src="/shared.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

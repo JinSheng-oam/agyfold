@@ -368,14 +368,22 @@ export function normalizeTopbarPayload(snapshot, bridge = {}) {
       id: String(h.id || ''),
       conversationId: String(h.conversationId || ''),
       title: String(h.title || ''),
+      projectName: String(h.projectName || ''),
       source: String(h.source || 'manual'),
       status: String(h.status || 'completed'),
       focus: String(h.focus || ''),
       finishedAt: Number(h.finishedAt || 0),
       beforeTokens: Number(h.beforeTokens || 0),
       afterTokens: h.afterTokens === null || h.afterTokens === undefined ? null : Number(h.afterTokens),
+      savedTokens: h.savedTokens === null || h.savedTokens === undefined ? null : Number(h.savedTokens),
       savedRatio: h.savedRatio === null || h.savedRatio === undefined ? null : Number(h.savedRatio),
     })),
+    historyStats: snapshot?.historyStats || {
+      totalCompactions: history.length,
+      measuredCount: 0,
+      totalSavedTokens: 0,
+      avgSavedRatio: 0,
+    },
     sessions: sessions.slice(0, MAX_POPOVER_SESSIONS).map((s) => ({
       conversationId: String(s.conversationId || ''),
       shortId: String(s.shortId || String(s.conversationId || '').slice(0, 8)),
@@ -389,7 +397,12 @@ export function normalizeTopbarPayload(snapshot, bridge = {}) {
       totalInputTokens: Number(s.totalInputTokens || 0),
       cachedTokens: Number(s.cachedTokens || 0),
       softThreshold: Number(s.softThreshold || cfg.softThreshold || 180000),
+      hardThreshold: Number(s.hardThreshold || cfg.hardThreshold || 220000),
       effectiveHardThreshold: Number(s.effectiveHardThreshold || cfg.hardThreshold || 220000),
+      autoCompact: s.autoCompact !== false,
+      cacheExpireAction: s.cacheExpireAction === 'compact' ? 'compact' : s.cacheExpireAction === 'notify' ? 'notify' : (cfg.cacheExpireAction === 'compact' ? 'compact' : 'notify'),
+      hasOverride: Boolean(s.hasOverride),
+      override: s.override && typeof s.override === 'object' ? { ...s.override } : null,
       usagePct: Number(s.usagePct || 0),
       softTickPct: Number(s.softTickPct || 80),
       thresholdLevel: String(s.thresholdLevel || 'ok'),
@@ -399,6 +412,7 @@ export function normalizeTopbarPayload(snapshot, bridge = {}) {
       cacheStatus: String(s.cacheStatus || 'none'),
       cacheAlertActive: Boolean(s.cacheAlertActive),
       lastCompactCommand: String(s.lastCompactCommand || '/compact'),
+      lastDispatch: s.lastDispatch && typeof s.lastDispatch === 'object' ? { ...s.lastDispatch } : null,
       lastRequestAt: Number(s.lastRequestAt || 0),
       updatedAt: Number(s.updatedAt || 0),
       queue: Array.isArray(s.queue)
@@ -415,14 +429,17 @@ export function normalizeTopbarPayload(snapshot, bridge = {}) {
 
 function getWidgetAssets() {
   const cssText = readWidgetAsset('topbar-widget.css');
+  const sharedJs = readWidgetAsset('shared.js');
   const jsSource = readWidgetAsset('topbar-widget.js');
   const widgetHash = createHash('sha1')
     .update(cssText)
     .update('\0')
+    .update(sharedJs)
+    .update('\0')
     .update(jsSource)
     .digest('hex')
     .slice(0, 12);
-  return { cssText, jsSource, widgetHash };
+  return { cssText, sharedJs, jsSource, widgetHash };
 }
 
 function buildProbeExpression() {
@@ -465,6 +482,7 @@ function buildFullMountExpression(normalizedPayload, assets) {
     payload: normalizedPayload,
   });
   return `(() => {
+${assets.sharedJs}
 ${assets.jsSource}
 return mountAgyFoldTopbar(${configJson});
 })()`;
@@ -619,6 +637,43 @@ export function startTopbarLoop(getSnapshotFn, dispatchFn, { forceFirst = false 
   void run();
   syncTimer = setInterval(run, TOPBAR_POLL_INTERVAL_MS);
   syncTimer.unref?.();
+}
+
+export async function focusConversationInDesktop(conversationId) {
+  const cleanId = String(conversationId || '').trim();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanId)) {
+    return { ok: false, reason: 'invalid_conversation_id' };
+  }
+  const found = discoverDevToolsPort();
+  if (!found) return { ok: false, reason: 'devtools_unavailable' };
+  const targets = await listPageTargets(found.port);
+  if (!targets.length) return { ok: false, reason: 'no_target' };
+
+  const expr = `(() => {
+    const id = ${JSON.stringify(cleanId)};
+    const nextPath = '/c/' + id;
+    if (window.location.pathname === nextPath) return { ok: true, same: true };
+    const link = document.querySelector('a[href*="/c/' + id + '"]');
+    if (link) {
+      link.click();
+      return { ok: true, via: 'link' };
+    }
+    const url = new URL(window.location.href);
+    url.pathname = nextPath;
+    window.history.pushState({}, '', url.toString());
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    return { ok: true, via: 'pushState' };
+  })()`;
+
+  for (const target of targets) {
+    try {
+      const res = await cdpEvaluate(target.webSocketDebuggerUrl, expr);
+      if (res?.result?.value?.ok) return { ok: true, ...res.result.value };
+    } catch {
+      // try next target
+    }
+  }
+  return { ok: false, reason: 'navigation_failed' };
 }
 
 export function stopTopbarLoop() {

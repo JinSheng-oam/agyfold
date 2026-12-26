@@ -182,3 +182,46 @@ test('PreInvocation hook does not inject literal /compact when native dispatchMo
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('POST /api/session/override and /api/history/cleanup work end-to-end', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agyfold-ov-'));
+  const runtime = createAgyFoldRuntime({
+    configDir: dir,
+    configPath: join(dir, 'config.json'),
+    enableWatcher: false,
+    enableNotifications: false,
+    enableTicker: false,
+  });
+  try {
+    runtime.manager.ingestTranscriptUpdate('conv-ov', {
+      usage: { totalInputTokens: 120000, uncachedInputTokens: 5000, cachedTokens: 115000, stepIndex: 1 },
+    });
+    const ovOut = await runtime.dispatchApi('/api/session/override', 'POST', {
+      conversationId: 'conv-ov',
+      softThreshold: 100000,
+      hardThreshold: 150000,
+      autoCompact: false,
+    });
+    const ovData = JSON.parse(ovOut.body);
+    assert.equal(ovData.ok, true);
+    assert.equal(ovData.snapshot.sessions[0].hasOverride, true);
+    assert.equal(ovData.snapshot.sessions[0].softThreshold, 100000);
+    assert.equal(ovData.snapshot.sessions[0].autoCompact, false);
+
+    runtime.manager._recordHistory({
+      conversationId: 'c-bad',
+      source: 'detected',
+      title: '',
+      beforeTokens: 0,
+      afterTokens: 40000,
+      startedAt: 100,
+    });
+    const cleanOut = await runtime.dispatchApi('/api/history/cleanup', 'POST', { removeAnomalies: true });
+    const cleanData = JSON.parse(cleanOut.body);
+    assert.equal(cleanData.ok, true);
+    assert.equal(cleanData.removed, 1);
+  } finally {
+    runtime.stopBackground();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -398,3 +398,103 @@ test('markSubagent hides child sessions and first-sight CHECKPOINT never records
   assert.equal(history.length, 0);
   assert.equal(alerts.length, 0);
 });
+
+test('per-session overrides control thresholds, autoCompact, and cacheExpireAction independently', () => {
+  const { manager, alerts, advance, now } = makeManager({
+    softThreshold: 180000,
+    hardThreshold: 220000,
+    cacheExpireAction: 'notify',
+    cacheTtlSec: 300,
+    cacheWarnAheadSec: 60,
+  });
+
+  manager.ingestTranscriptUpdate('c-ov', {
+    usage: {
+      totalInputTokens: 250000,
+      uncachedInputTokens: 5000,
+      cachedTokens: 245000,
+      timestampMs: now(),
+      stepIndex: 1,
+    },
+  });
+  assert.equal(manager.getSnapshot().sessions[0].queue.length, 1);
+  manager.cancelTask('c-ov', manager.getSnapshot().sessions[0].queue[0].id);
+
+  // Raise hard threshold to 300K and disable autoCompact for this session
+  manager.setSessionOverride('c-ov', { softThreshold: 260000, hardThreshold: 300000, autoCompact: false });
+  manager.ingestTranscriptUpdate('c-ov', {
+    usage: {
+      totalInputTokens: 280000,
+      uncachedInputTokens: 5000,
+      cachedTokens: 275000,
+      timestampMs: now(),
+      stepIndex: 2,
+    },
+  });
+  let s = manager.getSnapshot().sessions[0];
+  assert.equal(s.hasOverride, true);
+  assert.equal(s.autoCompact, false);
+  assert.equal(s.softThreshold, 260000);
+  assert.equal(s.effectiveHardThreshold, 300000);
+  assert.equal(s.queue.length, 0);
+
+  // Even inside cache warn window, autoCompact: false prevents auto-enqueue
+  manager.setSessionOverride('c-ov', { cacheExpireAction: 'compact' });
+  advance(250_000);
+  manager.tick();
+  assert.equal(manager.getSnapshot().sessions[0].queue.length, 0);
+
+  // Re-enable autoCompact -> cache warn auto-enqueues immediately
+  manager.setSessionOverride('c-ov', { autoCompact: true });
+  s = manager.getSnapshot().sessions[0];
+  assert.equal(s.queue.length, 1);
+  assert.equal(s.queue[0].source, 'cache');
+
+  // Reset restores global defaults
+  manager.setSessionOverride('c-ov', { reset: true });
+  s = manager.getSnapshot().sessions[0];
+  assert.equal(s.hasOverride, false);
+  assert.equal(s.softThreshold, 180000);
+  assert.equal(s.hardThreshold, 220000);
+  assert.ok(alerts.length >= 1);
+});
+
+test('cleanupHistory removes duplicate detected entries and computes accurate historyStats', () => {
+  const { manager } = makeManager();
+  manager._recordHistory({
+    conversationId: 'c1',
+    title: '',
+    source: 'detected',
+    startedAt: 1000,
+    beforeTokens: 0,
+    afterTokens: 40000,
+  });
+  manager._recordHistory({
+    conversationId: 'c2',
+    title: 'Main',
+    projectName: 'agyfold',
+    source: 'detected',
+    startedAt: 2000,
+    beforeTokens: 200000,
+    afterTokens: 50000,
+  });
+  // Same (conversationId, startedAt) detected duplicate is ignored at write time
+  manager._recordHistory({
+    conversationId: 'c2',
+    title: 'Main',
+    projectName: 'agyfold',
+    source: 'detected',
+    startedAt: 2000,
+    beforeTokens: 200000,
+    afterTokens: 50000,
+  });
+  assert.equal(manager.history.length, 2);
+
+  const res = manager.cleanupHistory({ removeAnomalies: true });
+  assert.equal(res.removed, 1);
+  const stats = manager.getSnapshot().historyStats;
+  assert.equal(stats.totalCompactions, 1);
+  assert.equal(stats.measuredCount, 1);
+  assert.equal(stats.totalSavedTokens, 150000);
+  assert.equal(stats.avgSavedRatio, 75);
+});

@@ -57,14 +57,19 @@ function mountAgyFoldTopbar(config) {
     token: String(initialPayload.bridgeToken || ''),
   };
 
+  const S = globalThis.AgyFoldShared;
+
   const st = {
     open: false,
     tab: 'sessions', // 'sessions' | 'history'
     settingsOpen: false,
     busy: false,
     banner: null,
+    searchQuery: '',
+    filterMode: 'all', // 'all' | 'warn' | 'queued'
     sessions: Array.isArray(initialPayload.sessions) ? initialPayload.sessions : [],
     history: Array.isArray(initialPayload.history) ? initialPayload.history : [],
+    historyStats: initialPayload.historyStats || null,
     config: initialPayload.config || {
       softThreshold: 180000,
       hardThreshold: 220000,
@@ -81,7 +86,8 @@ function mountAgyFoldTopbar(config) {
     },
     focusOpen: new Set(),
     focusDrafts: new Map(),
-    collapsedProjects: new Set(),
+    overrideOpen: new Set(),
+    collapsedProjects: S.readCollapsedProjects(),
     dockKind: 'fixed',
     lastPopSig: '',
   };
@@ -93,19 +99,8 @@ function mountAgyFoldTopbar(config) {
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
 
-  const fmtK = (n) => {
-    const v = Number(n) || 0;
-    if (v >= 100000) return `${Math.round(v / 1000)}K`;
-    if (v >= 1000) return `${(v / 1000).toFixed(1)}K`;
-    return `${v}`;
-  };
-
-  const fmtTime = (ts) => {
-    if (!ts) return '';
-    const d = new Date(ts);
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-  };
+  const fmtK = S.fmtK;
+  const fmtTime = S.fmtTime;
 
   const api = async (path, method = 'GET', body) => {
     if (!bridge.port || !bridge.token) {
@@ -415,6 +410,14 @@ function mountAgyFoldTopbar(config) {
       </div>
     </form>
     <div class="banner" data-role="banner" hidden></div>
+    <div class="filter-bar" data-role="filter-bar">
+      <input class="input filter-input" type="search" data-role="search" placeholder="搜索标题 / 项目" aria-label="搜索会话" />
+      <div class="segmented filter-seg" data-role="filter-seg" role="tablist" aria-label="状态筛选">
+        <button class="seg-btn active" type="button" data-filter="all">全部</button>
+        <button class="seg-btn" type="button" data-filter="warn">预警</button>
+        <button class="seg-btn" type="button" data-filter="queued">排队</button>
+      </div>
+    </div>
     <div class="pop-body" data-role="body"></div>
   `;
 
@@ -556,55 +559,14 @@ function mountAgyFoldTopbar(config) {
     const focusedId = active?.dataset?.focusFor || '';
     const selStart = active?.selectionStart ?? null;
 
-    if (!st.sessions.length) {
-      refs.body.innerHTML = '<div class="empty">暂无活跃会话</div>';
+    const filtered = S.filterSessions(st.sessions, {
+      query: st.searchQuery,
+      filterMode: st.filterMode,
+    });
+    if (!filtered.length) {
+      refs.body.innerHTML = `<div class="empty">${st.sessions.length ? '没有匹配的会话' : '暂无活跃会话'}</div>`;
       return;
     }
-
-    const groupSessionsByProject = (sessions) => {
-      const rankSession = (s) => {
-        if (s.state === 'COMPACTING') return 5;
-        if (s.cacheAlertActive) return 4;
-        if ((s.queue?.length || 0) > 0) return 3;
-        if (s.thresholdLevel === 'hard') return 2;
-        if (s.thresholdLevel === 'soft') return 1;
-        return 0;
-      };
-      const isUrgent = (rank) => rank >= 3;
-      const bucketMap = new Map();
-      for (const s of sessions) {
-        const projectId = String(s.projectId || '').trim();
-        const key = projectId || '__unassigned__';
-        let bucket = bucketMap.get(key);
-        if (!bucket) {
-          const label =
-            String(s.projectName || '').trim() ||
-            (projectId === 'outside-of-project' ? '未归属项目' : '未分类');
-          const kindRank =
-            projectId && projectId !== 'outside-of-project'
-              ? 2
-              : projectId === 'outside-of-project'
-                ? 1
-                : 0;
-          bucket = { key, label, kindRank, maxRank: 0, maxTime: 0, sessions: [] };
-          bucketMap.set(key, bucket);
-        }
-        bucket.sessions.push(s);
-        const r = rankSession(s);
-        if (r > bucket.maxRank) bucket.maxRank = r;
-        const t = Number(s.lastRequestAt || s.updatedAt || 0);
-        if (t > bucket.maxTime) bucket.maxTime = t;
-      }
-      return [...bucketMap.values()].sort((a, b) => {
-        const ua = isUrgent(a.maxRank) ? 1 : 0;
-        const ub = isUrgent(b.maxRank) ? 1 : 0;
-        if (ub !== ua) return ub - ua;
-        if (b.kindRank !== a.kindRank) return b.kindRank - a.kindRank;
-        if (b.maxRank !== a.maxRank) return b.maxRank - a.maxRank;
-        if (b.maxTime !== a.maxTime) return b.maxTime - a.maxTime;
-        return a.label.localeCompare(b.label, 'zh-CN');
-      });
-    };
 
     const renderCardHtml = (s) => {
         const cacheTxt = s.compacted
@@ -638,12 +600,31 @@ function mountAgyFoldTopbar(config) {
             : '排队压缩';
         const badges = [
           s.product === 'cli' ? '<span class="tag">CLI</span>' : '',
+          s.hasOverride ? `<span class="tag">${s.autoCompact === false ? '手动' : '自定义'}</span>` : '',
           s.compacted ? '<span class="tag IDLE">已压缩</span>' : '',
           s.backoffActive ? `<span class="tag warn">熔断 #${s.backoffLevel}</span>` : '',
           `<span class="tag ${esc(s.state)}">${esc(s.state)}</span>`,
         ]
           .filter(Boolean)
           .join('');
+        const dispatchNote =
+          s.lastDispatch && !s.lastDispatch.ok && s.lastDispatch.reason
+            ? `<div class="dispatch-note">调度跳过：${esc(S.formatDispatchReason(s.lastDispatch.reason))}</div>`
+            : '';
+        const overrideRow = st.overrideOpen.has(s.conversationId)
+          ? `<form class="override-panel" data-override-form="${esc(s.conversationId)}">
+              <div class="override-grid">
+                <label class="field"><span class="field-label">软阈值 (K)</span><input class="input" type="number" min="1" max="5000" step="1" name="soft" value="${Math.round((s.softThreshold || 180000) / 1000)}" /></label>
+                <label class="field"><span class="field-label">硬阈值 (K)</span><input class="input" type="number" min="1" max="5000" step="1" name="hard" value="${Math.round((s.hardThreshold || 220000) / 1000)}" /></label>
+              </div>
+              <label class="override-row"><span>允许自动压缩</span><input type="checkbox" name="autoCompact" ${s.autoCompact !== false ? 'checked' : ''} /></label>
+              <label class="override-row"><span>缓存过期动作</span><select class="input" name="cacheAction" style="width:auto;height:22px"><option value="notify" ${s.cacheExpireAction === 'compact' ? '' : 'selected'}>仅通知</option><option value="compact" ${s.cacheExpireAction === 'compact' ? 'selected' : ''}>自动压缩</option></select></label>
+              <div class="override-actions">
+                ${s.hasOverride ? `<button class="btn" type="button" data-override-reset="${esc(s.conversationId)}" style="flex:0 0 auto;height:22px;padding:0 7px">恢复全局</button>` : ''}
+                <button class="btn btn-primary" type="submit" style="flex:0 0 auto;height:22px;padding:0 8px">应用</button>
+              </div>
+            </form>`
+          : '';
         const focusRow = st.focusOpen.has(s.conversationId)
           ? `<form class="focus-row" data-focus-form="${esc(s.conversationId)}"><input class="input" type="text" data-focus-for="${esc(s.conversationId)}" placeholder="保留重点（如：报错堆栈）" value="${esc(st.focusDrafts.get(s.conversationId) || '')}" /><button class="btn" type="submit" ${st.busy ? 'disabled' : ''}>入队</button></form>`
           : '';
@@ -663,7 +644,7 @@ function mountAgyFoldTopbar(config) {
             <div class="card-head">
               <div class="card-title-wrap">
                 <span class="dot ${s.state === 'COMPACTING' ? 'compacting' : s.thresholdLevel === 'hard' ? 'danger' : s.thresholdLevel === 'soft' || s.cacheAlertActive ? 'warn' : ''}"></span>
-                <span class="card-title" title="${esc(s.conversationId)}">${esc(s.title || s.shortId)}</span>
+                <button class="card-title-btn" type="button" data-open-conv="${esc(s.conversationId)}" title="跳转会话：${esc(s.conversationId)}">${esc(s.title || s.shortId)}</button>
               </div>
               <div class="card-badges">${badges}</div>
             </div>
@@ -678,16 +659,19 @@ function mountAgyFoldTopbar(config) {
             <div class="actions">
               <button class="${primaryCls}" type="button" data-enqueue="${esc(s.conversationId)}" data-source="${s.cacheAlertActive ? 'cache' : 'manual'}" ${st.busy || s.compacted ? 'disabled' : ''}>${primaryLabel}</button>
               <button class="btn btn-icon-sm" type="button" data-focus-toggle="${esc(s.conversationId)}" title="填写保留重点" aria-label="填写保留重点">注</button>
+              <button class="btn btn-icon-sm" type="button" data-override-toggle="${esc(s.conversationId)}" title="单会话阈值与策略" aria-label="单会话阈值与策略">调</button>
               <button class="btn btn-icon-sm" type="button" data-copy="${esc(s.lastCompactCommand || '/compact')}" title="复制 ${esc(s.lastCompactCommand || '/compact')}" aria-label="复制 /compact 指令"><svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="8" height="8" rx="1.5"/><path d="M3 10.5V4a1 1 0 0 1 1-1h6.5"/></svg></button>
               ${resetBtn}
             </div>
+            ${dispatchNote}
+            ${overrideRow}
             ${focusRow}
             ${queueHtml}
           </div>
         `;
     };
 
-    const groups = groupSessionsByProject(st.sessions);
+    const groups = S.groupSessionsByProject(filtered);
     refs.body.innerHTML = groups
       .map((g) => {
         const collapsed = st.collapsedProjects.has(g.key);
@@ -742,6 +726,11 @@ function mountAgyFoldTopbar(config) {
       refs.body.innerHTML = `<div class="history-head"><span>0 条记录</span></div><div class="empty">暂无压缩记录</div>`;
       return;
     }
+    const stats = st.historyStats || S.computeHistoryStats(list);
+    const statsHtml =
+      stats.measuredCount > 0
+        ? `<div class="history-stats">累计 ${stats.totalCompactions} 次 · 节省 ${fmtK(stats.totalSavedTokens)} · 均值 -${stats.avgSavedRatio}%</div>`
+        : '';
     const itemsHtml = list
       .map((h) => {
         const [label, cls] = statusMap[h.status] || ['完成', ''];
@@ -749,10 +738,14 @@ function mountAgyFoldTopbar(config) {
           h.afterTokens !== null && h.afterTokens !== undefined
             ? `${fmtK(h.beforeTokens)} → ${fmtK(h.afterTokens)}${h.savedRatio !== null ? ` (-${h.savedRatio}%)` : ''}`
             : `${fmtK(h.beforeTokens)} → —`;
+        const projTag = h.projectName ? `<span class="tag">${esc(h.projectName)}</span>` : '';
         return `
           <div class="history-item">
             <div class="history-top">
-              <span class="history-title">${esc(h.title || String(h.conversationId || '').slice(0, 8))}</span>
+              <div class="history-title-wrap">
+                <span class="history-title">${esc(h.title || String(h.conversationId || '').slice(0, 8))}</span>
+                ${projTag}
+              </div>
               <span class="tag ${cls}">${label}</span>
             </div>
             ${h.focus ? `<div class="history-focus">${esc(h.focus)}</div>` : ''}
@@ -764,7 +757,7 @@ function mountAgyFoldTopbar(config) {
         `;
       })
       .join('');
-    refs.body.innerHTML = `<div class="history-head"><span>${list.length} 条记录</span><button class="ghost-btn" type="button" data-action="clear-history">清空</button></div>${itemsHtml}`;
+    refs.body.innerHTML = `${statsHtml}<div class="history-head"><span>${list.length} 条记录</span><div class="history-head-actions"><button class="ghost-btn" type="button" data-action="cleanup-history">清理异常</button><button class="ghost-btn" type="button" data-action="clear-history">清空</button></div></div>${itemsHtml}`;
   };
 
   const renderPopover = () => {
@@ -781,6 +774,8 @@ function mountAgyFoldTopbar(config) {
     }
     refs.settingsBtn.classList.toggle('active', st.settingsOpen);
     refs.settingsForm.hidden = !st.settingsOpen;
+    const filterBar = popEl.querySelector('[data-role="filter-bar"]');
+    if (filterBar) filterBar.hidden = st.tab !== 'sessions';
 
     if (st.tab === 'sessions') {
       renderSessionsBody();
@@ -795,6 +790,7 @@ function mountAgyFoldTopbar(config) {
     const data = await api('/api/state', 'GET');
     st.sessions = data.sessions || [];
     st.history = data.history || [];
+    if (data.historyStats) st.historyStats = data.historyStats;
     if (data.config) st.config = { ...st.config, ...data.config };
     if (st.settingsOpen && !portalRoot.activeElement?.matches?.('[data-cfg]')) {
       // Keep user edits intact while settings drawer is open
@@ -870,6 +866,11 @@ function mountAgyFoldTopbar(config) {
   onDispose(() => pillBtn.removeEventListener('click', onPillClick));
 
   const onPopInput = (e) => {
+    if (e.target.dataset?.role === 'search') {
+      st.searchQuery = e.target.value;
+      renderSessionsBody();
+      return;
+    }
     const inp = e.target.closest('[data-focus-for]');
     if (inp) {
       st.focusDrafts.set(inp.dataset.focusFor, inp.value);
@@ -913,6 +914,31 @@ function mountAgyFoldTopbar(config) {
       }
       return;
     }
+    const ovConvId = form.dataset?.overrideForm;
+    if (ovConvId) {
+      const soft = Number(form.querySelector('[name="soft"]')?.value) * 1000;
+      const hard = Number(form.querySelector('[name="hard"]')?.value) * 1000;
+      const autoCompact = Boolean(form.querySelector('[name="autoCompact"]')?.checked);
+      const cacheExpireAction = form.querySelector('[name="cacheAction"]')?.value === 'compact' ? 'compact' : 'notify';
+      try {
+        const res = await api('/api/session/override', 'POST', {
+          conversationId: ovConvId,
+          softThreshold: soft,
+          hardThreshold: hard,
+          autoCompact,
+          cacheExpireAction,
+        });
+        st.overrideOpen.delete(ovConvId);
+        st.sessions = res.snapshot?.sessions || st.sessions;
+        if (res.config) st.config = { ...st.config, ...res.config };
+        setBanner('已保存单会话策略', 'ok', 2200);
+        renderPill();
+        renderPopover();
+      } catch (err) {
+        setBanner(err.message, 'error');
+      }
+      return;
+    }
     const convId = form.dataset?.focusForm;
     if (convId) {
       const focus = (st.focusDrafts.get(convId) || '').trim();
@@ -921,6 +947,18 @@ function mountAgyFoldTopbar(config) {
   };
 
   const onPopClick = async (e) => {
+    const filterBtn = e.target.closest('[data-filter]');
+    if (filterBtn) {
+      st.filterMode = filterBtn.dataset.filter || 'all';
+      const seg = popEl.querySelector('[data-role="filter-seg"]');
+      if (seg) {
+        for (const b of seg.querySelectorAll('.seg-btn')) {
+          b.classList.toggle('active', b === filterBtn);
+        }
+      }
+      renderSessionsBody();
+      return;
+    }
     const tabBtn = e.target.closest('[data-tab]');
     if (tabBtn) {
       st.tab = tabBtn.dataset.tab;
@@ -962,6 +1000,7 @@ function mountAgyFoldTopbar(config) {
         const snap = await api('/api/refresh', 'POST');
         st.sessions = snap.sessions || st.sessions;
         st.history = snap.history || st.history;
+        if (snap.historyStats) st.historyStats = snap.historyStats;
         if (snap.config) st.config = { ...st.config, ...snap.config };
         renderPill();
         renderPopover();
@@ -970,10 +1009,23 @@ function mountAgyFoldTopbar(config) {
       }
       return;
     }
+    if (btn.dataset.action === 'cleanup-history') {
+      try {
+        const res = await api('/api/history/cleanup', 'POST', { removeAnomalies: true });
+        st.history = res.history || st.history;
+        st.historyStats = res.historyStats || st.historyStats;
+        setBanner(res.removed > 0 ? `已清理 ${res.removed} 条重复/异常记录` : '没有可清理的异常记录', 'ok', 2600);
+        renderPopover();
+      } catch (err) {
+        setBanner(err.message, 'error');
+      }
+      return;
+    }
     if (btn.dataset.action === 'clear-history') {
       try {
-        await api('/api/history/clear', 'POST');
+        const res = await api('/api/history/clear', 'POST');
         st.history = [];
+        st.historyStats = res.historyStats || S.computeHistoryStats([]);
         renderPopover();
       } catch (err) {
         setBanner(err.message, 'error');
@@ -984,7 +1036,45 @@ function mountAgyFoldTopbar(config) {
       const key = btn.dataset.toggleProject;
       if (st.collapsedProjects.has(key)) st.collapsedProjects.delete(key);
       else st.collapsedProjects.add(key);
+      S.writeCollapsedProjects(st.collapsedProjects);
       renderPopover();
+      return;
+    }
+    if (btn.dataset.openConv) {
+      const id = btn.dataset.openConv;
+      const nextPath = `/c/${id}`;
+      const link = document.querySelector(`a[href*="/c/${id}"]`);
+      if (link) {
+        link.click();
+      } else {
+        const url = new URL(window.location.href);
+        url.pathname = nextPath;
+        window.history.pushState({}, '', url.toString());
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      }
+      setPopoverOpen(false);
+      return;
+    }
+    if (btn.dataset.overrideToggle) {
+      const id = btn.dataset.overrideToggle;
+      if (st.overrideOpen.has(id)) st.overrideOpen.delete(id);
+      else st.overrideOpen.add(id);
+      renderPopover();
+      return;
+    }
+    if (btn.dataset.overrideReset) {
+      const id = btn.dataset.overrideReset;
+      try {
+        const res = await api('/api/session/override', 'POST', { conversationId: id, reset: true });
+        st.overrideOpen.delete(id);
+        st.sessions = res.snapshot?.sessions || st.sessions;
+        if (res.config) st.config = { ...st.config, ...res.config };
+        setBanner('已恢复全局策略', 'ok', 2200);
+        renderPill();
+        renderPopover();
+      } catch (err) {
+        setBanner(err.message, 'error');
+      }
       return;
     }
     if (btn.dataset.focusToggle) {
@@ -1019,6 +1109,7 @@ function mountAgyFoldTopbar(config) {
         });
         st.sessions = res.snapshot?.sessions || st.sessions;
         st.history = res.snapshot?.history || st.history;
+        if (res.snapshot?.historyStats) st.historyStats = res.snapshot.historyStats;
         setBanner('已重置会话状态', 'ok');
       } catch (err) {
         setBanner(err.message, 'error');
@@ -1182,6 +1273,7 @@ function mountAgyFoldTopbar(config) {
         });
         st.sessions = res.snapshot?.sessions || st.sessions;
         st.history = res.snapshot?.history || st.history;
+        if (res.snapshot?.historyStats) st.historyStats = res.snapshot.historyStats;
         renderPill();
         if (st.open) renderPopover();
 
@@ -1297,6 +1389,7 @@ function mountAgyFoldTopbar(config) {
     }
     st.sessions = Array.isArray(payload?.sessions) ? payload.sessions : st.sessions;
     if (Array.isArray(payload?.history)) st.history = payload.history;
+    if (payload?.historyStats) st.historyStats = payload.historyStats;
     if (payload?.config) st.config = { ...st.config, ...payload.config };
     renderPill();
     if (st.open) renderPopover();

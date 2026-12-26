@@ -20,9 +20,11 @@ export const DEFAULT_CONFIG = Object.freeze({
   showTopbar: false,
   topbarMode: 'auto-left', // 'auto-left' | 'auto-right' | 'custom'
   topbarOffsetX: 0,
+  sessionOverrides: {},
 });
 
 const MAX_HISTORY_ENTRIES = 200;
+const MAX_SESSION_OVERRIDES = 100;
 
 export function getConfigDir(overrideDir) {
   if (overrideDir) return resolve(overrideDir);
@@ -148,6 +150,9 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     4000,
     DEFAULT_CONFIG.topbarOffsetX
   );
+  const rawOverrides =
+    src.sessionOverrides !== undefined ? src.sessionOverrides : base.sessionOverrides;
+  const sessionOverrides = normalizeSessionOverrides(rawOverrides);
 
   return {
     port,
@@ -167,7 +172,44 @@ export function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
     showTopbar,
     topbarMode,
     topbarOffsetX,
+    sessionOverrides,
   };
+}
+
+export function normalizeSessionOverrideEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const out = {};
+  if (raw.softThreshold !== undefined && raw.softThreshold !== null && raw.softThreshold !== '') {
+    out.softThreshold = clampInt(raw.softThreshold, 1000, 5_000_000, DEFAULT_CONFIG.softThreshold);
+  }
+  if (raw.hardThreshold !== undefined && raw.hardThreshold !== null && raw.hardThreshold !== '') {
+    out.hardThreshold = clampInt(raw.hardThreshold, 1000, 5_000_000, DEFAULT_CONFIG.hardThreshold);
+  }
+  if (out.softThreshold !== undefined && out.hardThreshold !== undefined && out.hardThreshold < out.softThreshold) {
+    out.hardThreshold = out.softThreshold;
+  }
+  if (typeof raw.autoCompact === 'boolean') {
+    out.autoCompact = raw.autoCompact;
+  }
+  if (raw.cacheExpireAction === 'compact' || raw.cacheExpireAction === 'notify') {
+    out.cacheExpireAction = raw.cacheExpireAction;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+export function normalizeSessionOverrides(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result = {};
+  const entries = Object.entries(raw);
+  for (const [rawId, val] of entries) {
+    const id = String(rawId || '').trim();
+    if (!id || id.length > 100) continue;
+    const normalized = normalizeSessionOverrideEntry(val);
+    if (!normalized) continue;
+    result[id] = normalized;
+    if (Object.keys(result).length >= MAX_SESSION_OVERRIDES) break;
+  }
+  return result;
 }
 
 export function atomicWriteJson(filePath, data) {
@@ -228,6 +270,7 @@ function normalizeHistoryItem(item) {
     id: String(item.id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`),
     conversationId,
     title: String(item.title || '').slice(0, 80),
+    projectName: String(item.projectName || '').slice(0, 80),
     source: ['manual', 'auto', 'cache', 'skill', 'detected'].includes(item.source)
       ? item.source
       : 'manual',
@@ -243,6 +286,25 @@ function normalizeHistoryItem(item) {
     savedRatio,
     backoffLevel: clampInt(item.backoffLevel, 0, 50, 0),
   };
+}
+
+export function dedupeHistory(entries, { removeAnomalies = false } = {}) {
+  const seenDetected = new Set();
+  const out = [];
+  for (const raw of Array.isArray(entries) ? entries : []) {
+    const item = normalizeHistoryItem(raw);
+    if (!item) continue;
+    if (removeAnomalies && item.source === 'detected' && item.beforeTokens === 0 && !item.title) {
+      continue;
+    }
+    if (item.source === 'detected') {
+      const key = `${item.conversationId.toLowerCase()}::${item.startedAt}`;
+      if (seenDetected.has(key)) continue;
+      seenDetected.add(key);
+    }
+    out.push(item);
+  }
+  return out.slice(0, MAX_HISTORY_ENTRIES);
 }
 
 export function loadHistory(configDir) {
