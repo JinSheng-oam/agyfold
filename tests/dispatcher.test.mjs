@@ -5,8 +5,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   dispatchNativeCompactViaLsRpc,
+  fetchConversationDetail,
   fetchConversationMeta,
   fetchConversationTitles,
+  isSubagentMetadata,
   loadProjectNames,
   resolveLsEndpoint,
 } from '../sidecars/panel/lib/dispatcher.mjs';
@@ -226,4 +228,29 @@ test('loadProjectNames and fetchConversationMeta resolve real project names and 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('fetchConversationDetail and isSubagentMetadata distinguish child subagents from main conversations', async () => {
+  assert.equal(isSubagentMetadata({ id: 'child-1', parentConversationId: 'main-1' }), true);
+  assert.equal(isSubagentMetadata({ id: 'main-1', parentConversationId: 'main-1' }), false);
+  assert.equal(isSubagentMetadata({ id: 'main-1', parentConversationId: '' }), false);
+
+  const detail = await fetchConversationDetail('child-1', {
+    env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:4321', ANTIGRAVITY_CSRF_TOKEN: 'secret' },
+    fetchFn: async () => ({
+      ok: true,
+      json: async () => ({
+        id: 'child-1',
+        metadata: {
+          parentConversationId: 'main-1',
+          rootConversationId: 'main-1',
+          projectId: 'proj-1',
+        },
+        annotations: {},
+        state: {},
+      }),
+    }),
+  });
+  assert.equal(detail.parentConversationId, 'main-1');
+  assert.equal(isSubagentMetadata(detail), true);
 });

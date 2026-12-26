@@ -107,6 +107,7 @@ export class SessionQueueManager extends EventEmitter {
         titleSource: meta.titleSource || (meta.title ? 'transcript' : ''),
         projectId: meta.projectId || '',
         projectName: meta.projectName || '',
+        isSubagent: Boolean(meta.isSubagent),
         model: meta.model || '',
         transcriptPath: meta.transcriptPath || '',
         state: SessionState.IDLE,
@@ -814,25 +815,28 @@ export class SessionQueueManager extends EventEmitter {
 
     const cp = snapshot.checkpoint;
     if (cp && cp.stepIndex > session.lastCheckpointStep) {
+      const isFirstSight = meta.isInitialSeed || meta.isFirstSight || session.lastStepIndex < 0;
       session.lastCheckpointStep = cp.stepIndex;
-      if (session.state === SessionState.COMPACTING) {
+      if (session.state === SessionState.COMPACTING && !session.isSubagent) {
         this._completeCompaction(session, {
           postTokens: snapshot.usage?.totalInputTokens ?? null,
           status: 'completed',
         });
         changed = true;
-      } else if (!meta.isInitialSeed) {
+      } else if (!isFirstSight && !session.isSubagent) {
         // Record manual / host-triggered CHECKPOINT compaction in audit history
         const beforeTokens =
           cp.usage?.totalInputTokens || session.totalInputTokens || 0;
-        session.awaitingPostCompactCheck = {
-          startedAt: cp.timestampMs || ts,
-          finishedAt: ts,
-          source: 'detected',
-          focus: '',
-          beforeTokens,
-        };
-        changed = true;
+        if (beforeTokens > 0) {
+          session.awaitingPostCompactCheck = {
+            startedAt: cp.timestampMs || ts,
+            finishedAt: ts,
+            source: 'detected',
+            focus: '',
+            beforeTokens,
+          };
+          changed = true;
+        }
       }
     }
 
@@ -903,8 +907,8 @@ export class SessionQueueManager extends EventEmitter {
             this._finalizePostCompactCheck(session, pending, usage.totalInputTokens, ts);
           }
 
-          // Only evaluate automatic thresholds on fresh / active updates
-          if (!meta.isInitialSeed && !session.compacted) {
+          // Only evaluate automatic thresholds on fresh / active updates of main conversations
+          if (!meta.isInitialSeed && !meta.isFirstSight && !session.compacted && !session.isSubagent) {
             this._evaluateThresholds(session);
           }
         }
@@ -915,7 +919,9 @@ export class SessionQueueManager extends EventEmitter {
     }
 
     if (changed) {
-      this._evaluateCacheWarning(session, ts);
+      if (!session.isSubagent) {
+        this._evaluateCacheWarning(session, ts);
+      }
       this.emit('change', this.getSnapshot());
     }
     return this._serializeSession(session, ts);
@@ -996,6 +1002,25 @@ export class SessionQueueManager extends EventEmitter {
   }
 
   /**
+   * Marks a session as a child/subagent conversation so it is excluded from
+   * visible session lists, alerts, auto-queueing, and detected history rows.
+   */
+  markSubagent(conversationId, isSubagent = true) {
+    const session = this.sessions.get(String(conversationId || '').trim());
+    if (!session) return false;
+    const next = Boolean(isSubagent);
+    if (session.isSubagent === next) return false;
+    session.isSubagent = next;
+    if (next) {
+      session.queue = [];
+      session.cacheAlertActive = false;
+      session.awaitingPostCompactCheck = false;
+    }
+    this.emit('change', this.getSnapshot());
+    return true;
+  }
+
+  /**
    * Backward-compatible alias for applying host conversation titles.
    */
   applyHostTitles(titleMap) {
@@ -1010,6 +1035,7 @@ export class SessionQueueManager extends EventEmitter {
     let changed = false;
 
     for (const session of this.sessions.values()) {
+      if (session.isSubagent) continue;
       // Safety unlock for stuck COMPACTING sessions
       if (session.state === SessionState.COMPACTING && session.activeCompaction) {
         const elapsedMs = ts - session.activeCompaction.startedAt;
@@ -1095,6 +1121,7 @@ export class SessionQueueManager extends EventEmitter {
   getSnapshot() {
     const ts = this.now();
     const sessions = [...this.sessions.values()]
+      .filter((s) => !s.isSubagent)
       .map((s) => this._serializeSession(s, ts))
       .sort((a, b) => {
         // Priority: COMPACTING > cache alert > hard > soft > queued > most recent

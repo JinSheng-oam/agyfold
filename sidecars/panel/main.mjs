@@ -7,8 +7,10 @@ import { loadConfig, loadHistory, saveConfig, saveHistory } from './lib/config.m
 import {
   dispatchCompactViaAgentApi,
   dispatchNativeCompactViaLsRpc,
+  fetchConversationDetail,
   fetchConversationMeta,
   getDispatcherStatus,
+  isSubagentMetadata,
 } from './lib/dispatcher.mjs';
 import { sendDesktopNotification } from './lib/notifier.mjs';
 import { SessionQueueManager, usesNativeDispatch } from './lib/queue-manager.mjs';
@@ -153,6 +155,8 @@ export function createAgyFoldRuntime({
   let lastTitleSyncAt = 0;
   /** @type {Set<string>} */
   const titleQueriedSessionIds = new Set();
+  /** @type {Map<string, 'main'|'subagent'>} */
+  const subagentCheckCache = new Map();
 
   function syncHostTitles({ force = false } = {}) {
     if (!enableWatcher || !getDispatcherStatus().hasLsEnv) {
@@ -170,7 +174,34 @@ export function createAgyFoldRuntime({
       titleQueriedSessionIds.add(id);
     }
     titleSyncInFlight = fetchConversationMeta({ geminiDir })
-      .then((meta) => (meta ? manager.applyHostMetadata(meta) : 0))
+      .then(async (meta) => {
+        if (!meta) return 0;
+        let updated = manager.applyHostMetadata(meta);
+        // Classify sessions absent from ListConversations via GetConversation (once per session)
+        for (const session of manager.sessions.values()) {
+          const id = session.conversationId;
+          const idLower = id.toLowerCase();
+          if (meta.has(idLower)) {
+            subagentCheckCache.set(idLower, 'main');
+            continue;
+          }
+          const cached = subagentCheckCache.get(idLower);
+          if (cached === 'subagent') {
+            if (manager.markSubagent(id, true)) updated += 1;
+            continue;
+          }
+          if (cached === 'main') continue;
+          const detail = await fetchConversationDetail(id);
+          if (!detail) continue;
+          if (isSubagentMetadata(detail)) {
+            subagentCheckCache.set(idLower, 'subagent');
+            if (manager.markSubagent(id, true)) updated += 1;
+          } else {
+            subagentCheckCache.set(idLower, 'main');
+          }
+        }
+        return updated;
+      })
       .catch(() => 0)
       .finally(() => {
         titleSyncInFlight = null;

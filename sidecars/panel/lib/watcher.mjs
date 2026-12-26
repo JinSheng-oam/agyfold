@@ -152,6 +152,17 @@ export class SessionTranscriptWatcher {
     const snap = readTranscriptSnapshot(filePath, { includeTitle });
     if (!snap) return;
 
+    // Ignore stale transcripts (>24h old) picked up for the first time by Windows fs.watch metadata events
+    const isFirstSight = !prev;
+    if (isFirstSight && !isInitialSeed && snap.mtimeMs < Date.now() - SEED_MAX_AGE_MS) {
+      this.seen.set(filePath, {
+        mtimeMs: snap.mtimeMs,
+        size: snap.fileSize,
+        hasTitle: true,
+      });
+      return;
+    }
+
     if (prev && snap.mtimeMs === prev.mtimeMs && snap.fileSize === prev.size) {
       return;
     }
@@ -165,6 +176,7 @@ export class SessionTranscriptWatcher {
       product: meta.product,
       transcriptPath: filePath,
       isInitialSeed,
+      isFirstSight,
     });
   }
 

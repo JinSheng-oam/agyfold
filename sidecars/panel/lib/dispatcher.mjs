@@ -217,6 +217,63 @@ export async function fetchConversationMeta({
 }
 
 /**
+ * Returns true when conversation metadata identifies a child/subagent conversation.
+ */
+export function isSubagentMetadata(meta) {
+  const parent = String(meta?.parentConversationId || '').trim().toLowerCase();
+  const id = String(meta?.id || '').trim().toLowerCase();
+  return Boolean(parent && parent !== id);
+}
+
+/**
+ * Fetches a single conversation's metadata via `ConversationService/GetConversation`
+ * so unknown sessions (omitted from `ListConversations`) can be reliably identified
+ * as child/subagent conversations. Returns `null` when unavailable or not found.
+ */
+export async function fetchConversationDetail(
+  conversationId,
+  { env = process.env, fetchFn = globalThis.fetch, timeoutMs = 4000 } = {}
+) {
+  const cleanId = String(conversationId || '').trim();
+  const ep = resolveLsEndpoint(env);
+  if (!cleanId || !ep || typeof fetchFn !== 'function') return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
+  try {
+    const res = await fetchFn(`${ep.baseUrl}${CONVERSATION_SERVICE_PREFIX}GetConversation`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': ep.csrfToken,
+      },
+      body: JSON.stringify({ conversationId: cleanId }),
+      signal: controller.signal,
+    });
+    if (!res?.ok) return null;
+    const conv = await res.json();
+    const id = String(conv?.id || cleanId).trim();
+    const md = conv?.metadata || {};
+    return {
+      id,
+      parentConversationId: String(md.parentConversationId || '').trim(),
+      rootConversationId: String(md.rootConversationId || '').trim(),
+      projectId: String(md.projectId || '').trim(),
+      title: (
+        String(conv?.annotations?.title || '').trim() ||
+        String(conv?.state?.summary || '').trim()
+      ).slice(0, 120),
+      isArchived: Boolean(conv?.annotations?.archived),
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Fetches authoritative user-visible conversation titles from Antigravity's local
  * `ConversationService/ListConversations` endpoint (`annotations.title`, falling
  * back to `state.summary` when empty). Returns a lowercased-id -> title Map,

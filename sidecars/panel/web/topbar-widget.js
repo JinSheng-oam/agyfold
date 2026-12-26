@@ -565,11 +565,12 @@ function mountAgyFoldTopbar(config) {
       const rankSession = (s) => {
         if (s.state === 'COMPACTING') return 5;
         if (s.cacheAlertActive) return 4;
-        if (s.thresholdLevel === 'hard') return 3;
-        if ((s.queue?.length || 0) > 0) return 2;
+        if ((s.queue?.length || 0) > 0) return 3;
+        if (s.thresholdLevel === 'hard') return 2;
         if (s.thresholdLevel === 'soft') return 1;
         return 0;
       };
+      const isUrgent = (rank) => rank >= 3;
       const bucketMap = new Map();
       for (const s of sessions) {
         const projectId = String(s.projectId || '').trim();
@@ -595,8 +596,11 @@ function mountAgyFoldTopbar(config) {
         if (t > bucket.maxTime) bucket.maxTime = t;
       }
       return [...bucketMap.values()].sort((a, b) => {
-        if (b.maxRank !== a.maxRank) return b.maxRank - a.maxRank;
+        const ua = isUrgent(a.maxRank) ? 1 : 0;
+        const ub = isUrgent(b.maxRank) ? 1 : 0;
+        if (ub !== ua) return ub - ua;
         if (b.kindRank !== a.kindRank) return b.kindRank - a.kindRank;
+        if (b.maxRank !== a.maxRank) return b.maxRank - a.maxRank;
         if (b.maxTime !== a.maxTime) return b.maxTime - a.maxTime;
         return a.label.localeCompare(b.label, 'zh-CN');
       });

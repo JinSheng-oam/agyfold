@@ -370,3 +370,31 @@ test('applyHostTitles overrides transcript title, survives later transcript refr
   assert.equal(s.projectId, 'proj-1');
   assert.equal(s.projectName, 'agyfold');
 });
+
+test('markSubagent hides child sessions and first-sight CHECKPOINT never records fake 0->N history', () => {
+  const { manager, alerts, history } = makeManager();
+
+  // First sight with an existing CHECKPOINT must NOT record a bogus 0->40K history row
+  manager.ingestTranscriptUpdate(
+    'child-conv',
+    {
+      checkpoint: { stepIndex: 10, timestampMs: 1_699_000_000_000, usage: null },
+      usage: { totalInputTokens: 200000, uncachedInputTokens: 5000, cachedTokens: 195000, stepIndex: 11 },
+    },
+    { isFirstSight: true }
+  );
+  assert.equal(history.length, 0);
+  assert.equal(alerts.length, 0);
+
+  // Marking as subagent removes it from visible snapshot and blocks future alerts/history
+  assert.equal(manager.markSubagent('child-conv', true), true);
+  assert.equal(manager.getSnapshot().sessions.length, 0);
+
+  manager.ingestTranscriptUpdate('child-conv', {
+    checkpoint: { stepIndex: 20, timestampMs: 1_699_500_000_000, usage: { totalInputTokens: 250000 } },
+    usage: { totalInputTokens: 260000, uncachedInputTokens: 5000, cachedTokens: 255000, stepIndex: 21 },
+  });
+  assert.equal(manager.getSnapshot().sessions.length, 0);
+  assert.equal(history.length, 0);
+  assert.equal(alerts.length, 0);
+});
