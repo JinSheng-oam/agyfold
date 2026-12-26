@@ -104,6 +104,7 @@ export class SessionQueueManager extends EventEmitter {
         conversationId: id,
         product: meta.product || 'desktop',
         title: meta.title || '',
+        titleSource: meta.titleSource || (meta.title ? 'transcript' : ''),
         model: meta.model || '',
         transcriptPath: meta.transcriptPath || '',
         state: SessionState.IDLE,
@@ -142,7 +143,10 @@ export class SessionQueueManager extends EventEmitter {
     } else {
       if (meta.product && !session.product) session.product = meta.product;
       if (meta.product && meta.product !== 'desktop') session.product = meta.product;
-      if (meta.title) session.title = meta.title;
+      if (meta.title && (meta.titleSource === 'host' || session.titleSource !== 'host')) {
+        session.title = meta.title;
+        session.titleSource = meta.titleSource || 'transcript';
+      }
       if (meta.model) session.model = meta.model;
       if (meta.transcriptPath) session.transcriptPath = meta.transcriptPath;
     }
@@ -795,8 +799,9 @@ export class SessionQueueManager extends EventEmitter {
     const ts = this.now();
     let changed = false;
 
-    if (snapshot.title && snapshot.title !== session.title) {
+    if (snapshot.title && session.titleSource !== 'host' && snapshot.title !== session.title) {
       session.title = snapshot.title;
+      session.titleSource = 'transcript';
       changed = true;
     }
     if (snapshot.lastPlannerHasToolCalls !== null && snapshot.lastPlannerHasToolCalls !== undefined) {
@@ -910,6 +915,57 @@ export class SessionQueueManager extends EventEmitter {
       this.emit('change', this.getSnapshot());
     }
     return this._serializeSession(session, ts);
+  }
+
+  /**
+   * Applies authoritative conversation titles from Antigravity's ConversationService.
+   * Host titles override transcript-guessed first-message titles and stay protected
+   * from subsequent transcript refreshes.
+   *
+   * @param {Map<string, string>|Record<string, string>} titleMap
+   * @returns {number} Number of sessions whose title was updated
+   */
+  applyHostTitles(titleMap) {
+    if (!titleMap) return 0;
+    const lookup = new Map();
+    const entries = titleMap instanceof Map ? titleMap.entries() : Object.entries(titleMap);
+    for (const [id, rawTitle] of entries) {
+      const cleanId = String(id || '').trim().toLowerCase();
+      const cleanTitle = String(rawTitle || '').trim().slice(0, 120);
+      if (cleanId && cleanTitle) lookup.set(cleanId, cleanTitle);
+    }
+    if (lookup.size === 0) return 0;
+
+    let updatedSessions = 0;
+    for (const session of this.sessions.values()) {
+      const hostTitle = lookup.get(session.conversationId.toLowerCase());
+      if (!hostTitle) continue;
+      if (session.title !== hostTitle || session.titleSource !== 'host') {
+        const titleChanged = session.title !== hostTitle;
+        session.title = hostTitle;
+        session.titleSource = 'host';
+        if (titleChanged) updatedSessions += 1;
+      }
+    }
+
+    let updatedHistory = false;
+    for (const item of this.history) {
+      const hostTitle = lookup.get(String(item?.conversationId || '').toLowerCase());
+      if (!hostTitle) continue;
+      const clipped = hostTitle.slice(0, 80);
+      if (item.title !== clipped) {
+        item.title = clipped;
+        updatedHistory = true;
+      }
+    }
+
+    if (updatedHistory) {
+      this.onHistoryChange(this.history);
+    }
+    if (updatedSessions > 0 || updatedHistory) {
+      this.emit('change', this.getSnapshot());
+    }
+    return updatedSessions;
   }
 
   /**

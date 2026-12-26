@@ -7,6 +7,7 @@ import { loadConfig, loadHistory, saveConfig, saveHistory } from './lib/config.m
 import {
   dispatchCompactViaAgentApi,
   dispatchNativeCompactViaLsRpc,
+  fetchConversationTitles,
   getDispatcherStatus,
 } from './lib/dispatcher.mjs';
 import { sendDesktopNotification } from './lib/notifier.mjs';
@@ -148,6 +149,34 @@ export function createAgyFoldRuntime({
   /** @type {Map<string, ReturnType<typeof setTimeout>>} */
   const dispatchTimers = new Map();
   let tickTimer = null;
+  let titleSyncInFlight = null;
+  let lastTitleSyncAt = 0;
+  /** @type {Set<string>} */
+  const titleQueriedSessionIds = new Set();
+
+  function syncHostTitles({ force = false } = {}) {
+    if (!enableWatcher || !getDispatcherStatus().hasLsEnv) {
+      return Promise.resolve(0);
+    }
+    if (titleSyncInFlight) return titleSyncInFlight;
+    const nowMs = Date.now();
+    const hasNewSession = [...manager.sessions.keys()].some((id) => !titleQueriedSessionIds.has(id));
+    const minIntervalMs = hasNewSession ? 3_000 : 30_000;
+    if (!force && nowMs - lastTitleSyncAt < minIntervalMs) {
+      return Promise.resolve(0);
+    }
+    lastTitleSyncAt = nowMs;
+    for (const id of manager.sessions.keys()) {
+      titleQueriedSessionIds.add(id);
+    }
+    titleSyncInFlight = fetchConversationTitles()
+      .then((titles) => (titles ? manager.applyHostTitles(titles) : 0))
+      .catch(() => 0)
+      .finally(() => {
+        titleSyncInFlight = null;
+      });
+    return titleSyncInFlight;
+  }
 
   function useNativeDispatch() {
     return usesNativeDispatch(manager.getConfig());
@@ -272,9 +301,11 @@ export function createAgyFoldRuntime({
 
   function startBackground() {
     watcher?.start();
+    void syncHostTitles({ force: true });
     if (enableTicker && !tickTimer) {
       tickTimer = setInterval(() => {
         manager.tick();
+        void syncHostTitles();
         if (useNativeDispatch()) {
           for (const session of manager.sessions.values()) {
             if (session.state === 'IDLE' && session.queue.length > 0) {
@@ -355,6 +386,7 @@ export function createAgyFoldRuntime({
 
       if (pathname === '/api/refresh' && method === 'POST') {
         watcher?.refreshNow();
+        await syncHostTitles({ force: true });
         return jsonPayload(manager.getSnapshot());
       }
 

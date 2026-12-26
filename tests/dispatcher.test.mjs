@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { dispatchNativeCompactViaLsRpc, resolveLsEndpoint } from '../sidecars/panel/lib/dispatcher.mjs';
+import {
+  dispatchNativeCompactViaLsRpc,
+  fetchConversationTitles,
+  resolveLsEndpoint,
+} from '../sidecars/panel/lib/dispatcher.mjs';
 
 test('resolveLsEndpoint accepts only loopback addresses with CSRF token', () => {
   assert.deepEqual(
@@ -112,4 +116,51 @@ test('dispatchNativeCompactViaLsRpc sends native slashCommand item with preserve
   ]);
   assert.deepEqual(sendCall.body.cascadeConfig, userConfig);
   assert.deepEqual(sendCall.body.customAgentSpec, userAgentSpec);
+});
+
+test('fetchConversationTitles prefers annotations.title, falls back to state.summary, and handles pagination', async () => {
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:4321', ANTIGRAVITY_CSRF_TOKEN: 'secret' };
+  const calls = [];
+  const titles = await fetchConversationTitles({
+    env,
+    fetchFn: async (url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push({ url, headers: init.headers, body });
+      if (!body.pageToken) {
+        return {
+          ok: true,
+          json: async () => ({
+            conversations: [
+              { id: 'AAA-111', annotations: { title: 'Real Title' }, state: { summary: 'Fallback Summary' } },
+              { id: 'bbb-222', annotations: { title: '   ' }, state: { summary: 'Summary Only' } },
+            ],
+            nextPageToken: 'p2',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          conversations: [{ id: 'ccc-333', annotations: { title: 'Page 2 Title' }, state: {} }],
+        }),
+      };
+    },
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, 'http://127.0.0.1:4321/product.v1.ConversationService/ListConversations');
+  assert.equal(calls[0].headers['x-antigravity-csrf-token'], 'secret');
+  assert.equal(calls[0].body.includeArchived, true);
+  assert.equal(titles.get('aaa-111'), 'Real Title');
+  assert.equal(titles.get('bbb-222'), 'Summary Only');
+  assert.equal(titles.get('ccc-333'), 'Page 2 Title');
+
+  assert.equal(await fetchConversationTitles({ env: {} }), null);
+  assert.equal(
+    await fetchConversationTitles({
+      env,
+      fetchFn: async () => ({ ok: false, json: async () => ({}) }),
+    }),
+    null
+  );
 });

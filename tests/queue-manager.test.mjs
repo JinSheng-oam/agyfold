@@ -326,3 +326,38 @@ test('native dispatch modes never inject literal /compact text or spam compact-r
   assert.equal(stop.action, 'proceed');
   assert.equal(alerts.filter((a) => a.type === 'compact-ready').length, 0);
 });
+
+test('applyHostTitles overrides transcript title, survives later transcript refreshes, supports rename, and backfills history', () => {
+  const { manager, history } = makeManager();
+  const id = 'BB6747AA-99e3-4691-9ad1-6d8039d68930';
+
+  manager.ingestTranscriptUpdate(id, {
+    title: '先创建一个公开仓库',
+    usage: { totalInputTokens: 50000, uncachedInputTokens: 5000, cachedTokens: 45000, stepIndex: 1 },
+  });
+  manager._recordHistory({
+    conversationId: id,
+    title: '先创建一个公开仓库',
+    beforeTokens: 200000,
+    afterTokens: 40000,
+  });
+
+  // Apply authoritative host title (case-insensitive id)
+  const updated = manager.applyHostTitles(new Map([[id.toLowerCase(), 'Create A Public Repository']]));
+  assert.equal(updated, 1);
+  assert.equal(manager.getSnapshot().sessions[0].title, 'Create A Public Repository');
+  assert.equal(history[0].title, 'Create A Public Repository');
+
+  // Later transcript update must NOT revert host title
+  manager.ingestTranscriptUpdate(id, {
+    title: '先创建一个公开仓库',
+    usage: { totalInputTokens: 60000, uncachedInputTokens: 5000, cachedTokens: 55000, stepIndex: 2 },
+  });
+  assert.equal(manager.getSnapshot().sessions[0].title, 'Create A Public Repository');
+
+  // User renames in Antigravity -> host title updates cleanly
+  const renamed = manager.applyHostTitles({ [id]: 'AgyFold 开发会话' });
+  assert.equal(renamed, 1);
+  assert.equal(manager.getSnapshot().sessions[0].title, 'AgyFold 开发会话');
+  assert.equal(history[0].title, 'AgyFold 开发会话');
+});

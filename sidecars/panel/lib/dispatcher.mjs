@@ -4,6 +4,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 const CONNECT_SERVICE_PREFIX = '/exa.language_server_pb.LanguageServerService/';
+const CONVERSATION_SERVICE_PREFIX = '/product.v1.ConversationService/';
+const MAX_TITLE_PAGES = 5;
 
 function isLsRunStatusBusy(rawStatus) {
   const s = String(rawStatus || '').trim().toUpperCase();
@@ -99,6 +101,70 @@ export async function callLocalLsRpc(method, body = {}, timeoutMs = 5000, env = 
     return await res.json();
   } finally {
     clearTimeout(timer);
+  }
+}
+
+/**
+ * Fetches authoritative user-visible conversation titles from Antigravity's local
+ * `ConversationService/ListConversations` endpoint (`annotations.title`, falling
+ * back to `state.summary` when empty). Returns a lowercased-id -> title Map,
+ * or `null` if the local LS endpoint is unavailable or unreachable.
+ */
+export async function fetchConversationTitles({
+  env = process.env,
+  fetchFn = globalThis.fetch,
+  timeoutMs = 4000,
+  pageSize = 100,
+} = {}) {
+  const ep = resolveLsEndpoint(env);
+  if (!ep || typeof fetchFn !== 'function') return null;
+
+  const titles = new Map();
+  let pageToken = '';
+  const clampedPageSize = Math.max(1, Math.min(100, Math.round(Number(pageSize) || 100)));
+
+  try {
+    for (let page = 0; page < MAX_TITLE_PAGES; page += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
+      let data;
+      try {
+        const body = { pageSize: clampedPageSize, includeArchived: true };
+        if (pageToken) body.pageToken = pageToken;
+        const res = await fetchFn(`${ep.baseUrl}${CONVERSATION_SERVICE_PREFIX}ListConversations`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-antigravity-csrf-token': ep.csrfToken,
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+        if (!res?.ok) return titles.size > 0 ? titles : null;
+        data = await res.json();
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const list = Array.isArray(data?.conversations) ? data.conversations : [];
+      for (const conv of list) {
+        const id = String(conv?.id || '').trim().toLowerCase();
+        if (!id) continue;
+        const title = (
+          String(conv?.annotations?.title || '').trim() ||
+          String(conv?.state?.summary || '').trim()
+        ).slice(0, 120);
+        if (title) titles.set(id, title);
+      }
+
+      const nextToken = String(data?.nextPageToken || '').trim();
+      if (!nextToken || list.length === 0) break;
+      pageToken = nextToken;
+    }
+    return titles;
+  } catch {
+    return titles.size > 0 ? titles : null;
   }
 }
 
